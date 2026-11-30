@@ -3,11 +3,22 @@ import QuartzCore
 
 enum Mood: String { case idle, working, waiting, done }
 
+struct SceneAction {
+    enum Style { case neutral, approve, deny }
+    var id: String
+    var title: String
+    var style: Style
+    var maxWidth: CGFloat = 140
+}
+
 struct Scene {
     var mood: Mood
     var t: Double          // seconds since this mood started
     var title: String
     var subtitle: String
+    var diffAdded: Int = 0
+    var diffRemoved: Int = 0
+    var actions: [SceneAction] = []
 }
 
 // MARK: - Helpers
@@ -105,19 +116,162 @@ enum Renderer {
         scene: Scene,
         compact: Bool,
         pet: PetInfo? = nil,
-        sheet: PetSheet? = nil
+        sheet: PetSheet? = nil,
+        highlightedActionId: String? = nil
     ) {
         let activePet = pet ?? PetStore.shared.activePet
         let activeSheet = sheet ?? PetStore.shared.sheet(for: activePet)
 
-        if !compact {
-            drawText(scene, x: bounds.minX + 86, maxX: bounds.maxX - 6, bounds: bounds)
-        }
-
         c.saveGState()
         c.clip(to: bounds)
+
+        if !compact {
+            var textMaxX = bounds.maxX - 6
+            let buttons = layoutButtons(for: scene, in: bounds)
+            if let leftmost = buttons.map(\.rect.minX).min() {
+                textMaxX = min(textMaxX, leftmost - 10)
+            } else if scene.diffAdded > 0 || scene.diffRemoved > 0 {
+                let diffW = drawDiffPill(c, bounds: bounds, added: scene.diffAdded, removed: scene.diffRemoved)
+                if diffW > 0 { textMaxX = min(textMaxX, bounds.maxX - 4 - diffW - 10) }
+            }
+            drawText(scene, x: bounds.minX + 86, maxX: textMaxX, bounds: bounds)
+            if !buttons.isEmpty {
+                drawActionButtons(c, buttons: buttons, highlightedId: highlightedActionId)
+            }
+        }
+
         drawStage(c, bounds: bounds, scene: scene, compact: compact, pet: activePet, sheet: activeSheet)
         c.restoreGState()
+    }
+
+    /// Computes right-aligned button rects so rendering and touch hit-testing share one layout.
+    static func layoutButtons(for scene: Scene, in bounds: CGRect) -> [(action: SceneAction, rect: CGRect)] {
+        guard !scene.actions.isEmpty else { return [] }
+        let isWaiting = scene.mood == .waiting
+        let btnHeight: CGFloat = isWaiting ? 28 : 27
+        let y = bounds.midY - btnHeight / 2
+        let spacing: CGFloat = 6
+        var rightEdge = bounds.maxX - 4
+        var result: [(action: SceneAction, rect: CGRect)] = []
+
+        for action in scene.actions.reversed() {
+            let font = actionFont(for: action.style)
+            let textW = ceil(NSAttributedString(string: action.title, attributes: [.font: font]).size().width)
+            let hPad: CGFloat = action.style == .neutral ? 11 : 14
+            let minW: CGFloat = action.style == .neutral ? 56 : 84
+            let w = min(action.maxWidth, max(minW, textW + hPad * 2))
+            let rect = CGRect(x: rightEdge - w, y: y, width: w, height: btnHeight)
+            result.append((action, rect))
+            rightEdge = rect.minX - spacing
+        }
+        return result.reversed()
+    }
+
+    private static func actionFont(for style: SceneAction.Style) -> NSFont {
+        style == .neutral
+            ? NSFont.systemFont(ofSize: 12.5, weight: .medium)
+            : NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+    }
+
+    private static func drawActionButtons(
+        _ c: CGContext,
+        buttons: [(action: SceneAction, rect: CGRect)],
+        highlightedId: String?
+    ) {
+        for (action, rect) in buttons {
+            let pressed = (highlightedId == action.id)
+            let fill: CGColor
+            let stroke: CGColor?
+            switch action.style {
+            case .approve:
+                fill = pressed ? rgb(0x1D7D43) : rgb(0x269C54)
+                stroke = CGColor(srgbRed: 0.45, green: 0.92, blue: 0.58, alpha: 0.35)
+            case .deny:
+                fill = pressed ? rgb(0xA2312C) : rgb(0xC93E38)
+                stroke = CGColor(srgbRed: 1.0, green: 0.55, blue: 0.52, alpha: 0.30)
+            case .neutral:
+                fill = pressed ? rgb(0x3A3D47) : rgb(0x262830)
+                stroke = CGColor(gray: 1, alpha: 0.14)
+            }
+
+            let radius: CGFloat = action.style == .neutral ? 6 : 7
+            let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            c.saveGState()
+            c.addPath(path)
+            c.setFillColor(fill)
+            c.fillPath()
+            if let stroke {
+                c.addPath(CGPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerWidth: radius, cornerHeight: radius, transform: nil))
+                c.setStrokeColor(stroke)
+                c.setLineWidth(1)
+                c.strokePath()
+            }
+            c.restoreGState()
+
+            let para = NSMutableParagraphStyle()
+            para.lineBreakMode = .byTruncatingTail
+            para.alignment = .center
+            let attr = NSAttributedString(string: action.title, attributes: [
+                .font: actionFont(for: action.style),
+                .foregroundColor: NSColor.white,
+                .paragraphStyle: para,
+            ])
+            let sz = attr.size()
+            let textRect = CGRect(
+                x: rect.minX + 6,
+                y: rect.midY - sz.height / 2 - 0.5,
+                width: max(0, rect.width - 12),
+                height: sz.height
+            )
+            attr.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+    }
+
+    @discardableResult
+    private static func drawDiffPill(_ c: CGContext, bounds: CGRect, added: Int, removed: Int) -> CGFloat {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        let addAttr = NSAttributedString(string: "+\(added)", attributes: [
+            .font: font,
+            .foregroundColor: NSColor(srgbRed: 0.36, green: 0.88, blue: 0.45, alpha: 1),
+        ])
+        let remAttr = NSAttributedString(string: "-\(removed)", attributes: [
+            .font: font,
+            .foregroundColor: NSColor(srgbRed: 0.95, green: 0.42, blue: 0.38, alpha: 1),
+        ])
+        let showAdd = added > 0
+        let showRem = removed > 0
+        guard showAdd || showRem else { return 0 }
+
+        let addW = showAdd ? ceil(addAttr.size().width) : 0
+        let remW = showRem ? ceil(remAttr.size().width) : 0
+        let gap: CGFloat = (showAdd && showRem) ? 6 : 0
+        let hPad: CGFloat = 8
+        let pillW = hPad * 2 + addW + gap + remW
+        let pillH: CGFloat = 22
+        let pillRect = CGRect(x: bounds.maxX - 4 - pillW, y: bounds.midY - pillH / 2, width: pillW, height: pillH)
+
+        let path = CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+        c.saveGState()
+        c.addPath(path)
+        c.setFillColor(rgb(0x1D2028))
+        c.fillPath()
+        c.addPath(CGPath(roundedRect: pillRect.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 6, cornerHeight: 6, transform: nil))
+        c.setStrokeColor(CGColor(gray: 1, alpha: 0.13))
+        c.setLineWidth(1)
+        c.strokePath()
+        c.restoreGState()
+
+        var tx = pillRect.minX + hPad
+        let th = max(addAttr.size().height, remAttr.size().height)
+        let ty = pillRect.midY - th / 2 - 0.5
+        if showAdd {
+            addAttr.draw(at: NSPoint(x: tx, y: ty))
+            tx += addW + gap
+        }
+        if showRem {
+            remAttr.draw(at: NSPoint(x: tx, y: ty))
+        }
+        return pillW
     }
 
     private static func drawStage(
