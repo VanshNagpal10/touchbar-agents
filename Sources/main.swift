@@ -51,6 +51,9 @@ final class StatusModel {
         var workStart: Double
         var updated: Double
         var tool: String
+        var toolDetail: String = ""
+        var diffAdded: Int = 0
+        var diffRemoved: Int = 0
     }
 
     private struct RolloutCandidate {
@@ -79,7 +82,12 @@ final class StatusModel {
     private var candidates: [String: RolloutCandidate] = [:]
     private var rolloutDetails: [String: (path: String, details: SessionDetails)] = [:]
     private var preview: (mood: Mood, until: Double)?
+    private var toast: (text: String, until: Double)?
     var onMoodChange: ((Mood) -> Void)?
+
+    func showToast(_ text: String, duration: Double = 2.0) {
+        toast = (text, CACurrentMediaTime() + duration)
+    }
 
     func tick() {
         let now = CACurrentMediaTime()
@@ -110,11 +118,19 @@ final class StatusModel {
                 since: info.liveSince > 0 ? info.liveSince : info.liveUpdated,
                 workStart: info.liveWorkStart > 0 ? info.liveWorkStart : info.liveUpdated,
                 updated: info.liveUpdated,
-                tool: info.liveTool
+                tool: info.liveTool,
+                toolDetail: info.liveToolDetail,
+                diffAdded: info.diffAdded,
+                diffRemoved: info.diffRemoved
             )
-            if let existing = byId[sid] {
+            if var existing = byId[sid] {
                 if rSess.updated > existing.updated + 0.8 {
                     byId[sid] = rSess
+                } else {
+                    if existing.toolDetail.isEmpty { existing.toolDetail = info.liveToolDetail }
+                    existing.diffAdded = max(existing.diffAdded, info.diffAdded)
+                    existing.diffRemoved = max(existing.diffRemoved, info.diffRemoved)
+                    byId[sid] = existing
                 }
             } else {
                 byId[sid] = rSess
@@ -152,10 +168,13 @@ final class StatusModel {
         for f in files where !f.hasPrefix(".") {
             let url = dir.appendingPathComponent(f)
             guard let s = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 4).map(String.init)
+            let lines = s.components(separatedBy: "\n")
+            let first = (lines.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = first.split(separator: " ", maxSplits: 4).map(String.init)
             guard parts.count >= 4, let since = Double(parts[1]), let ws = Double(parts[2]), let up = Double(parts[3]) else { continue }
             if now - up > sessionWindow { try? fm.removeItem(at: url); continue }
-            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : ""))
+            let detail = lines.count > 1 ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : "", toolDetail: detail))
         }
         return out
     }
@@ -432,42 +451,256 @@ final class StatusModel {
         return info.kp_eproc.e_ppid
     }
 
+    // MARK: Interactive Approvals & Idle Quick Actions
+
+    func respondToApproval(_ action: String) {
+        if preview != nil {
+            preview = nil
+            lastPoll = 0
+            tick()
+            showToast(action == "allow" ? "Allowed (preview)" : action == "deny" ? "Denied (preview)" : "Opened Codex")
+            return
+        }
+
+        let targetSession = waiting.sorted(by: { $0.updated > $1.updated }).first ?? focusSession
+        let pendingDir = Self.dir.deletingLastPathComponent().appendingPathComponent("pending")
+        let decisionDir = Self.dir.deletingLastPathComponent().appendingPathComponent("decisions")
+        let fm = FileManager.default
+
+        // Resolve hook-backed PermissionRequest IPC if a pending request file exists.
+        var resolvedSid: String?
+        if let sid = targetSession?.id, fm.fileExists(atPath: pendingDir.appendingPathComponent(sid).path) {
+            resolvedSid = sid
+        } else if let pendingFiles = try? fm.contentsOfDirectory(atPath: pendingDir.path),
+                  let first = pendingFiles.first(where: { !$0.hasPrefix(".") && !$0.hasSuffix(".tmp") }) {
+            resolvedSid = first
+        }
+
+        if let sid = resolvedSid {
+            try? fm.createDirectory(at: decisionDir, withIntermediateDirectories: true)
+            let dest = decisionDir.appendingPathComponent(sid)
+            let tmp = decisionDir.appendingPathComponent(".\(sid).tmp")
+            let value = (action == "allow" || action == "deny") ? action : "open"
+            try? value.write(to: tmp, atomically: true, encoding: .utf8)
+            _ = try? fm.replaceItemAt(dest, withItemAt: tmp)
+            if action == "allow" {
+                showToast("Approved tool call")
+            } else if action == "deny" {
+                showToast("Denied tool call")
+            } else {
+                activateFocusApp()
+            }
+            lastPoll = 0
+            tick()
+            return
+        }
+
+        // Fallback for Codex Desktop rollout approvals (no hook IPC): bring Codex forward,
+        // and click the matching Allow/Deny AX button automatically if Accessibility is granted.
+        activateFocusApp()
+        if action == "allow" || action == "deny" {
+            let allow = (action == "allow")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                _ = Self.clickDesktopApprovalButton(allow: allow)
+            }
+            showToast(allow ? "Focusing Codex to allow…" : "Focusing Codex to deny…")
+        }
+    }
+
+    private static func clickDesktopApprovalButton(allow: Bool) -> Bool {
+        guard AXIsProcessTrusted(),
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first else {
+            return false
+        }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef else { return false }
+        let win = winRef as! AXUIElement
+        let wanted: Set<String> = allow ? ["allow", "approve", "yes", "run", "accept"] : ["deny", "decline", "reject", "cancel"]
+        return findAndPressButton(in: win, matching: wanted, depth: 0)
+    }
+
+    private static func findAndPressButton(in el: AXUIElement, matching titles: Set<String>, depth: Int) -> Bool {
+        guard depth < 14 else { return false }
+        var roleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+        if let role = roleRef as? String, role == (kAXButtonRole as String) {
+            var titleRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleRef)
+            let title = (titleRef as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if titles.contains(title) || titles.contains(where: { title.hasPrefix($0 + " ") }) {
+                return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+            }
+        }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else { return false }
+        for child in children {
+            if findAndPressButton(in: child, matching: titles, depth: depth + 1) { return true }
+        }
+        return false
+    }
+
+    func lastProjectInfo() -> (name: String, path: String)? {
+        if let sid = focusSession?.id {
+            if let d = rolloutDetails[sid]?.details, !d.cwd.isEmpty {
+                let name = d.project.isEmpty ? (d.cwd as NSString).lastPathComponent : d.project
+                return (name, d.cwd)
+            }
+            if let c = candidates[sid], !c.cwd.isEmpty {
+                return ((c.cwd as NSString).lastPathComponent, c.cwd)
+            }
+            let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
+            let lines = (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n") ?? []
+            if lines.count > 1, !lines[1].isEmpty {
+                let cwd = lines[1]
+                let name = (lines.count > 4 && !lines[4].isEmpty) ? lines[4] : (cwd as NSString).lastPathComponent
+                return (name, cwd)
+            }
+        }
+        if let latest = rolloutDetails.values.max(by: { $0.details.liveUpdated < $1.details.liveUpdated })?.details,
+           !latest.cwd.isEmpty {
+            let name = latest.project.isEmpty ? (latest.cwd as NSString).lastPathComponent : latest.project
+            return (name, latest.cwd)
+        }
+        if let anyCand = candidates.values.first(where: { !$0.cwd.isEmpty }) {
+            return ((anyCand.cwd as NSString).lastPathComponent, anyCand.cwd)
+        }
+        return nil
+    }
+
+    func openNewCodexThread() {
+        if let url = URL(string: "codex://threads/new"), NSWorkspace.shared.open(url) {
+            showToast("Opening new Codex thread")
+            return
+        }
+        activateFocusApp()
+        showToast("Focused Codex")
+    }
+
+    func openLastProject() {
+        guard let proj = lastProjectInfo() else {
+            activateFocusApp()
+            return
+        }
+        let targetBundle = preferredEditorBundleId()
+        let folderURL = URL(fileURLWithPath: proj.path)
+        if let bundle = targetBundle,
+           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.open([folderURL], withApplicationAt: appURL, configuration: cfg) { _, _ in }
+        } else {
+            NSWorkspace.shared.open(folderURL)
+        }
+        showToast("Opened \(proj.name)")
+    }
+
+    private func preferredEditorBundleId() -> String? {
+        let cfgURL = Self.codexHome.appendingPathComponent("config.toml")
+        if let raw = try? String(contentsOf: cfgURL, encoding: .utf8) {
+            var inPrefs = false
+            for line in raw.components(separatedBy: "\n") {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("[") {
+                    inPrefs = (t == "[desktop.open-in-target-preferences]")
+                    continue
+                }
+                if inPrefs, t.hasPrefix("global") {
+                    let lower = t.lowercased()
+                    if lower.contains("cursor") { return "com.todesktop.230313mzl4w4u92" }
+                    if lower.contains("vscode") || lower.contains("code") { return "com.microsoft.VSCode" }
+                    if lower.contains("xcode") { return "com.apple.dt.Xcode" }
+                    if lower.contains("zed") { return "dev.zed.Zed" }
+                }
+            }
+        }
+        for bid in ["com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "dev.zed.Zed"] {
+            if !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
+                return bid
+            }
+        }
+        return nil
+    }
+
     // MARK: Text for the bar
 
     func scene() -> Scene {
         let t = CACurrentMediaTime() - animStart
         let now = Date().timeIntervalSince1970
         let isPreview = preview != nil
+        let activeToast = (toast != nil && CACurrentMediaTime() < toast!.until) ? toast!.text : nil
+
         switch mood {
         case .idle:
-            return Scene(mood: .idle, t: t, title: "Ready", subtitle: "Waiting for your prompt")
+            var actions = [SceneAction(id: "new_thread", title: "+ New", style: .neutral)]
+            if let proj = lastProjectInfo() {
+                actions.append(SceneAction(id: "open_project", title: "Open \(proj.name)", style: .neutral, maxWidth: 118))
+            }
+            actions.append(SceneAction(id: "toggle_details", title: "Details", style: .neutral))
+            return Scene(
+                mood: .idle,
+                t: t,
+                title: "Ready",
+                subtitle: activeToast ?? "Waiting for your prompt",
+                actions: actions
+            )
+
         case .waiting:
             let n = waiting.count
-            return Scene(
-                mood: .waiting,
-                t: t,
-                title: "Needs you",
-                subtitle: n > 1 ? "\(n) sessions are asking for permission" : "Codex is asking for permission"
-            )
+            let w = waiting.sorted { $0.updated > $1.updated }
+            let detail = w.first?.toolDetail ?? ""
+            let sub: String
+            if let activeToast {
+                sub = activeToast
+            } else if n > 1 {
+                sub = "\(n) sessions need permission"
+            } else if !detail.isEmpty {
+                sub = detail
+            } else {
+                sub = "Codex is asking for permission"
+            }
+            let actions = [
+                SceneAction(id: "allow", title: "✓ Allow", style: .approve),
+                SceneAction(id: "deny", title: "✕ Deny", style: .deny),
+                SceneAction(id: "open", title: "Open", style: .neutral),
+            ]
+            return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub, actions: actions)
+
         case .working:
             let dots = String(repeating: ".", count: Int(t * 2.5) % 4)
             let w = working.sorted { $0.updated > $1.updated }
             var sub: String
+            var addLines = 0
+            var remLines = 0
             if let s = w.first, !isPreview {
-                sub = "\(Self.label(for: s.tool)) · \(Self.duration(now - s.workStart))"
+                let actionLabel = s.toolDetail.isEmpty ? Self.label(for: s.tool) : s.toolDetail
+                sub = "\(actionLabel) · \(Self.duration(now - s.workStart))"
                 if w.count > 1 { sub += " · \(w.count) sessions" }
+                addLines = s.diffAdded
+                remLines = s.diffRemoved
             } else {
-                sub = "Editing files · \(Self.duration(t))"
+                sub = "Editing Mascot.swift · \(Self.duration(t))"
+                addLines = 18
+                remLines = 4
             }
             let seed = Int(working.first?.workStart ?? 0) % SpinnerVerbs.all.count
             let verb = SpinnerVerbs.all[(seed + Int(t / 3.2) * 11) % SpinnerVerbs.all.count]
-            return Scene(mood: .working, t: t, title: verb + dots, subtitle: sub)
+            return Scene(mood: .working, t: t, title: verb + dots, subtitle: sub, diffAdded: addLines, diffRemoved: remLines)
+
         case .done:
-            var sub = "All finished"
-            if let s = done.max(by: { $0.since < $1.since }), !isPreview, s.workStart > 0, s.since > s.workStart {
-                sub = "Finished in \(Self.duration(s.since - s.workStart))"
+            var sub = activeToast ?? "All finished"
+            var addLines = 0
+            var remLines = 0
+            if let s = done.max(by: { $0.since < $1.since }), !isPreview {
+                if activeToast == nil, s.workStart > 0, s.since > s.workStart {
+                    sub = "Finished in \(Self.duration(s.since - s.workStart))"
+                }
+                addLines = s.diffAdded
+                remLines = s.diffRemoved
             }
-            return Scene(mood: .done, t: t, title: "Done!", subtitle: sub)
+            return Scene(mood: .done, t: t, title: "Done!", subtitle: sub, diffAdded: addLines, diffRemoved: remLines)
         }
     }
 
@@ -524,7 +757,9 @@ final class MascotView: NSView {
     let compact: Bool
     var onTap: (() -> Void)?
     var onLongPress: (() -> Void)?
+    var onAction: ((String) -> Void)?
     private var swallowTap = false
+    private var highlightedActionId: String?
     var detailsUntil: Double = 0
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
     func toggleDetails() { detailsUntil = showingDetails ? 0 : CACurrentMediaTime() + 15 }
@@ -534,7 +769,8 @@ final class MascotView: NSView {
         self.compact = compact
         super.init(frame: NSRect(x: 0, y: 0, width: compact ? 46 : MascotView.fullWidth, height: 30))
         wantsLayer = true
-        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
+        allowedTouchTypes = .direct
+        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped(_:)))
         tap.allowedTouchTypes = .direct
         addGestureRecognizer(tap)
         let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
@@ -544,12 +780,64 @@ final class MascotView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    static let fullWidth: CGFloat = 660
+    static let fullWidth: CGFloat = 604
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
 
-    @objc private func tapped() {
+    override func touchesBegan(with event: NSEvent) {
+        if !compact && !showingDetails, let touch = event.touches(matching: .began, in: self).first {
+            let pt = touch.location(in: self)
+            let sc = model.scene()
+            highlightedActionId = Renderer.layoutButtons(for: sc, in: bounds)
+                .first(where: { $0.rect.insetBy(dx: -3, dy: -2).contains(pt) })?.action.id
+            if highlightedActionId != nil { needsDisplay = true }
+        }
+        super.touchesBegan(with: event)
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        if highlightedActionId != nil {
+            highlightedActionId = nil
+            needsDisplay = true
+        }
+        super.touchesEnded(with: event)
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        if highlightedActionId != nil {
+            highlightedActionId = nil
+            needsDisplay = true
+        }
+        super.touchesCancelled(with: event)
+    }
+
+    @objc private func tapped(_ g: NSClickGestureRecognizer) {
         if swallowTap { swallowTap = false; return }
+        let pt = g.location(in: self)
+        if !compact && showingDetails {
+            if pt.x >= 50 {
+                detailsUntil = 0
+                needsDisplay = true
+            } else {
+                onTap?()
+            }
+            return
+        }
+        if !compact {
+            let sc = model.scene()
+            for (action, rect) in Renderer.layoutButtons(for: sc, in: bounds) {
+                if rect.insetBy(dx: -3, dy: -2).contains(pt) {
+                    highlightedActionId = action.id
+                    needsDisplay = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                        self?.highlightedActionId = nil
+                        self?.needsDisplay = true
+                    }
+                    onAction?(action.id)
+                    return
+                }
+            }
+        }
         onTap?()
     }
 
@@ -567,7 +855,7 @@ final class MascotView: NSView {
             let (d, l) = model.detailInfo()
             DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l)
         } else {
-            Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact)
+            Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact, highlightedActionId: highlightedActionId)
         }
     }
 }
@@ -638,6 +926,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         trayView.onLongPress = { [weak self] in self?.showDetailsBar() }
         fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
         fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
+        fullView.onAction = { [weak self] id in
+            guard let self else { return }
+            switch id {
+            case "allow", "deny", "open":
+                self.model.respondToApproval(id)
+            case "new_thread":
+                self.model.openNewCodexThread()
+            case "open_project":
+                self.model.openLastProject()
+            case "toggle_details":
+                self.fullView.toggleDetails()
+            default:
+                break
+            }
+            self.fullView.needsDisplay = true
+        }
 
         bar = NSTouchBar()
         bar.delegate = self
