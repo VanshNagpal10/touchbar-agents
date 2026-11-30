@@ -215,7 +215,11 @@ final class PetStore {
             configMTime = cfgDate
             globalStateMTime = gsDate
             cachedCatalog = buildCatalog()
-            cachedCodexPetId = readCodexSelectedPet(configURL: cfgURL, globalStateURL: gsURL) ?? "codex"
+            let newPetId = readCodexSelectedPet(configURL: cfgURL, globalStateURL: gsURL) ?? "codex"
+            if !force && newPetId != cachedCodexPetId {
+                overridePetId = nil
+            }
+            cachedCodexPetId = newPetId
         }
     }
 
