@@ -1,0 +1,369 @@
+import Cocoa
+import QuartzCore
+
+enum Mood: String { case idle, working, waiting, done }
+
+struct Scene {
+    var mood: Mood
+    var t: Double          // seconds since this mood started
+    var title: String
+    var subtitle: String
+}
+
+// MARK: - Helpers
+
+private func clamp01(_ x: Double) -> Double { min(1, max(0, x)) }
+private func seg(_ t: Double, _ a: Double, _ b: Double) -> Double { clamp01((t - a) / (b - a)) }
+private func power2Out(_ x: Double) -> Double { 1 - (1 - x) * (1 - x) }
+private func power2InOut(_ x: Double) -> Double { x < 0.5 ? 2 * x * x : 1 - pow(-2 * x + 2, 2) / 2 }
+private func power3In(_ x: Double) -> Double { x * x * x }
+private func lerp(_ a: Double, _ b: Double, _ k: Double) -> Double { a + (b - a) * k }
+private func rad(_ deg: CGFloat) -> CGFloat { deg * .pi / 180 }
+private func fmod(_ a: Double, _ b: Double) -> Double {
+    let r = a.truncatingRemainder(dividingBy: b)
+    return r < 0 ? r + b : r
+}
+
+/// Tiny deterministic RNG so particles look random but stay stable frame to frame.
+private struct LCG {
+    var s: UInt64
+    init(_ seed: Int) { s = UInt64(truncatingIfNeeded: seed &* 2654435761 &+ 1013904223) | 1 }
+    mutating func next() -> Double {
+        s = s &* 6364136223846793005 &+ 1442695040888963407
+        return Double((s >> 33) & 0xFFFFFF) / Double(0xFFFFFF)
+    }
+}
+
+private func rgb(_ v: UInt32) -> CGColor {
+    CGColor(
+        srgbRed: CGFloat((v >> 16) & 0xFF) / 255,
+        green: CGFloat((v >> 8) & 0xFF) / 255,
+        blue: CGFloat(v & 0xFF) / 255,
+        alpha: 1
+    )
+}
+
+private enum Palette {
+    static let gold = rgb(0xF2C14E)
+    static let paper = rgb(0xF4F1EA)
+    static let blockDim = rgb(0x3B4252)
+    static let blockLit = rgb(0x7AA2F7)
+    static let blockNew = rgb(0xC0CAF5)
+    static let confettiColors: [CGColor] = [0x7AA2F7, 0xB59CFF, 0x5EC2B7, 0xF2C14E, 0xF472B6].map(rgb)
+}
+
+// MARK: - Idle patrol timing (full Touch Bar mode)
+
+private let idleRest1 = 2.0
+private let idleWalkRight = 1.4
+private let idleWave = 0.85
+private let idleRest2 = 1.6
+private let idleWalkLeft = 1.4
+private let idleRest3 = 1.4
+private let idleCycle = idleRest1 + idleWalkRight + idleWave + idleRest2 + idleWalkLeft + idleRest3
+private let walkDistance: CGFloat = 28
+
+private func idleState(_ t: Double, compact: Bool) -> (anim: PetAnim, animTime: Double, offsetX: CGFloat) {
+    if compact { return (.idle, t, 0) }
+    let u = fmod(t, idleCycle)
+    if u < idleRest1 {
+        return (.idle, u, 0)
+    }
+    let u1 = u - idleRest1
+    if u1 < idleWalkRight {
+        let p = power2InOut(u1 / idleWalkRight)
+        return (.runningRight, u1, walkDistance * CGFloat(p))
+    }
+    let u2 = u1 - idleWalkRight
+    if u2 < idleWave {
+        return (.waving, u2, walkDistance)
+    }
+    let u3 = u2 - idleWave
+    if u3 < idleRest2 {
+        return (.idle, u3, walkDistance)
+    }
+    let u4 = u3 - idleRest2
+    if u4 < idleWalkLeft {
+        let p = power2InOut(u4 / idleWalkLeft)
+        return (.runningLeft, u4, walkDistance * CGFloat(1 - p))
+    }
+    let u5 = u4 - idleWalkLeft
+    return (.idle, u5, 0)
+}
+
+// MARK: - Renderer
+
+enum Renderer {
+    static var workingTitleWidth: CGFloat = 82
+    static let fullPetSize = NSSize(width: 40, height: 30)
+    static let compactPetSize = NSSize(width: 38, height: 30)
+
+    /// Draws the scene into `bounds` of a flipped CGContext.
+    static func draw(
+        _ c: CGContext,
+        bounds: CGRect,
+        scene: Scene,
+        compact: Bool,
+        pet: PetInfo? = nil,
+        sheet: PetSheet? = nil
+    ) {
+        let activePet = pet ?? PetStore.shared.activePet
+        let activeSheet = sheet ?? PetStore.shared.sheet(for: activePet)
+
+        if !compact {
+            drawText(scene, x: bounds.minX + 86, maxX: bounds.maxX - 6, bounds: bounds)
+        }
+
+        c.saveGState()
+        c.clip(to: bounds)
+        drawStage(c, bounds: bounds, scene: scene, compact: compact, pet: activePet, sheet: activeSheet)
+        c.restoreGState()
+    }
+
+    private static func drawStage(
+        _ c: CGContext,
+        bounds: CGRect,
+        scene: Scene,
+        compact: Bool,
+        pet: PetInfo,
+        sheet: PetSheet?
+    ) {
+        let t = scene.t
+        let stageLeft: CGFloat = compact ? bounds.minX + 1 : bounds.minX + 8
+        let petW: CGFloat = compact ? min(compactPetSize.width, bounds.width - 2) : fullPetSize.width
+        let petH: CGFloat = compact ? min(compactPetSize.height, bounds.height) : min(fullPetSize.height, bounds.height)
+
+        switch scene.mood {
+        case .idle:
+            let st = idleState(t, compact: compact)
+            let x = compact ? bounds.midX - petW / 2 : stageLeft + st.offsetX
+            drawPet(c, sheet: sheet, pet: pet, anim: st.anim, time: st.animTime,
+                    targetBox: CGRect(x: x, y: bounds.maxY - petH, width: petW, height: petH),
+                    mood: .idle)
+
+        case .working:
+            let x = compact ? bounds.midX - petW / 2 : stageLeft + 4
+            if !compact {
+                drawCodeStack(c, t: t, baseX: x + petW + 6, groundY: bounds.maxY - 2, accent: pet.accentColor)
+                drawSparks(c, t: t, origin: CGPoint(x: x + petW, y: bounds.maxY - 10), accent: pet.accentColor)
+            }
+            drawPet(c, sheet: sheet, pet: pet, anim: .working, time: t,
+                    targetBox: CGRect(x: x, y: bounds.maxY - petH, width: petW, height: petH),
+                    mood: .working)
+
+        case .waiting:
+            let waitingW = compact ? min(28, petW) : petW
+            let x = compact ? bounds.minX + 1 : stageLeft + 4
+            let box = CGRect(x: x, y: bounds.maxY - petH, width: waitingW, height: petH)
+            drawPet(c, sheet: sheet, pet: pet, anim: .waiting, time: t, targetBox: box, mood: .waiting)
+            let bubbleX = compact ? bounds.maxX - 13 : x + waitingW + 6
+            let bubbleScale: CGFloat = compact ? 1.8 : 2.3
+            drawQuestionBubble(c, t: t, originX: bubbleX, baseY: bounds.minY + 4, px: bubbleScale, color: pet.accentColor)
+
+        case .done:
+            let celebrateDuration = 3.0
+            let x = compact ? bounds.midX - petW / 2 : stageLeft + 8
+            let box = CGRect(x: x, y: bounds.maxY - petH, width: petW, height: petH)
+            if t < celebrateDuration {
+                drawConfetti(c, t: t, center: CGPoint(x: box.midX, y: box.midY))
+                drawPet(c, sheet: sheet, pet: pet, anim: .jumping, time: t, targetBox: box, mood: .done)
+            } else {
+                let tf = t - celebrateDuration
+                // Alternate between celebrating (`review`) and waving cheerfully.
+                let cycle = fmod(tf, 2.8)
+                let anim: PetAnim = cycle < 1.8 ? .celebrate : .waving
+                let at = cycle < 1.8 ? cycle : cycle - 1.8
+                drawPet(c, sheet: sheet, pet: pet, anim: anim, time: at, targetBox: box, mood: .done)
+                if !compact {
+                    drawSparkle(c, t: tf, origin: CGPoint(x: box.maxX + 6, y: bounds.minY + 7), color: Palette.gold)
+                }
+            }
+        }
+    }
+
+    // MARK: - Pet drawing (spritesheet + procedural fallback)
+
+    private static func drawPet(
+        _ c: CGContext,
+        sheet: PetSheet?,
+        pet: PetInfo,
+        anim: PetAnim,
+        time: Double,
+        targetBox: CGRect,
+        mood: Mood
+    ) {
+        guard let sheet, let cgFrame = sheet.frame(for: anim, at: time) else {
+            drawFallbackBot(c, box: targetBox, accent: pet.accentColor, mood: mood, t: time)
+            return
+        }
+
+        // Scale the cell using this animation row's tight content bounds so standing/working
+        // poses fill the Touch Bar cleanly without being shrunk by the jump row's extra height.
+        let cb = sheet.bounds(for: anim)
+        let scale = min(targetBox.width / cb.width, targetBox.height / cb.height)
+        let drawW = CGFloat(sheet.cellWidth) * scale
+        let drawH = CGFloat(sheet.cellHeight) * scale
+        let contentCenterX = (cb.midX) * scale
+        let baselineY = (cb.maxY) * scale
+        let drawX = targetBox.midX - contentCenterX
+        let drawY = targetBox.maxY - baselineY
+
+        c.saveGState()
+        c.interpolationQuality = .medium
+        // Flip vertically because `MascotView` uses a flipped coordinate system.
+        c.translateBy(x: 0, y: drawY + drawH)
+        c.scaleBy(x: 1, y: -1)
+        c.draw(cgFrame, in: CGRect(x: drawX, y: 0, width: drawW, height: drawH))
+        c.restoreGState()
+    }
+
+    /// Crisp pixel-art fallback if spritesheet assets are unavailable.
+    private static func drawFallbackBot(_ c: CGContext, box: CGRect, accent: CGColor, mood: Mood, t: Double) {
+        let bounce: CGFloat = mood == .done ? CGFloat(-abs(sin(t * 7)) * 3) : (mood == .working ? CGFloat(sin(t * 14) * 0.7) : 0)
+        let r = box.insetBy(dx: 3, dy: 4).offsetBy(dx: 0, dy: bounce)
+        c.saveGState()
+        c.setFillColor(accent)
+        c.fill(CGRect(x: r.midX - 1, y: r.minY - 3, width: 2, height: 3))
+        c.fill(CGRect(x: r.minX, y: r.minY, width: r.width, height: r.height - 3))
+        // Legs
+        c.fill(CGRect(x: r.minX + 3, y: r.maxY - 3, width: 3, height: 4))
+        c.fill(CGRect(x: r.maxX - 6, y: r.maxY - 3, width: 3, height: 4))
+        // Eyes
+        c.setFillColor(rgb(0x16181F))
+        let blink = mood == .idle && fmod(t, 3.6) > 3.44
+        let eyeH: CGFloat = blink ? 1 : 3.5
+        c.fill(CGRect(x: r.minX + 4, y: r.minY + 6, width: 3.5, height: eyeH))
+        c.fill(CGRect(x: r.maxX - 7.5, y: r.minY + 6, width: 3.5, height: eyeH))
+        c.restoreGState()
+    }
+
+    // MARK: - World effects
+
+    private static let sparkCycle = 0.65
+
+    private static func drawCodeStack(_ c: CGContext, t: Double, baseX: CGFloat, groundY: CGFloat, accent: CGColor) {
+        let ticks = Int(t / sparkCycle)
+        let count = ticks % 13
+        for i in 0..<count {
+            let row = i / 3
+            let col = i % 3
+            var y = groundY - CGFloat(row + 1) * 4.5 + 1
+            let x = baseX + CGFloat(col) * 6.5 + (row % 2 == 1 ? 2.5 : 0)
+            var color = i % 2 == 0 ? Palette.blockDim : accent
+            if i == count - 1 {
+                let landed = Double(ticks) * sparkCycle
+                let k = clamp01((t - landed) / 0.16)
+                y -= CGFloat(6 * (1 - k) * (1 - k))
+                if t - landed < 0.35 { color = Palette.blockNew }
+            }
+            c.setFillColor(color)
+            c.fill(CGRect(x: x, y: y, width: 5.5, height: 3.5))
+        }
+    }
+
+    private static func drawSparks(_ c: CGContext, t: Double, origin: CGPoint, accent: CGColor) {
+        let k = Int(t / sparkCycle)
+        let age = t - Double(k) * sparkCycle
+        guard age < 0.28 else { return }
+        var rng = LCG(k + 17)
+        for i in 0..<5 {
+            let ang = -Double.pi * (0.2 + 0.6 * rng.next())
+            let v = 24.0 + 22.0 * rng.next()
+            let x = origin.x + CGFloat(cos(ang) * v * age)
+            let y = origin.y + CGFloat(sin(ang) * v * age + 75 * age * age)
+            c.setFillColor(i % 2 == 0 ? accent : Palette.gold)
+            let sz: CGFloat = age < 0.15 ? 2 : 1.5
+            c.fill(CGRect(x: x.rounded(), y: y.rounded(), width: sz, height: sz))
+        }
+    }
+
+    private static let questionGlyph = [
+        ".###.",
+        "#...#",
+        "....#",
+        "..##.",
+        "..#..",
+        ".....",
+        "..#..",
+    ]
+
+    private static func drawQuestionBubble(_ c: CGContext, t: Double, originX: CGFloat, baseY: CGFloat, px: CGFloat, color: CGColor) {
+        let u = fmod(t, 1.6)
+        var hop = 0.0, tilt = 0.0
+        if u < 0.16 { hop = sin(u / 0.16 * .pi / 2) }
+        else if u < 0.55 { hop = 1; tilt = 12 * sin((u - 0.16) / 0.39 * 2 * .pi) }
+        else if u < 0.7 { hop = 1 - power3In(seg(u, 0.55, 0.7)) * 1.25 }
+        else if u < 0.86 { hop = lerp(-0.25, 0, power2Out(seg(u, 0.7, 0.86))) }
+
+        let w = px * 5, h = px * 7
+        let origin = CGPoint(x: originX, y: baseY + 2 - CGFloat(hop) * 2.5)
+        c.saveGState()
+        c.translateBy(x: origin.x + w / 2, y: origin.y + h)
+        c.rotate(by: rad(CGFloat(tilt)))
+        c.translateBy(x: -w / 2, y: -h)
+        c.setFillColor(color)
+        var rects: [CGRect] = []
+        for (r, row) in questionGlyph.enumerated() {
+            for (col, ch) in row.enumerated() where ch == "#" {
+                rects.append(CGRect(x: CGFloat(col) * px, y: CGFloat(r) * px, width: px, height: px))
+            }
+        }
+        c.beginPath(); c.addRects(rects); c.fillPath()
+        c.restoreGState()
+    }
+
+    private static func drawConfetti(_ c: CGContext, t: Double, center: CGPoint) {
+        let cycle = 0.95
+        for wave in 0..<3 {
+            let start = Double(wave) * 0.42
+            guard t >= start else { continue }
+            let age = t - start
+            guard age < cycle else { continue }
+            var rng = LCG(wave * 101 + 7)
+            for i in 0..<10 {
+                let ang = -Double.pi * (0.1 + 0.8 * rng.next())
+                let speed = 22.0 + 34.0 * rng.next()
+                let x = center.x + CGFloat(cos(ang) * speed * age)
+                let y = center.y - 4 + CGFloat(sin(ang) * speed * age + 42 * age * age)
+                c.setFillColor(Palette.confettiColors[i % Palette.confettiColors.count])
+                let sz: CGFloat = age < 0.5 ? 2.5 : 1.5
+                c.fill(CGRect(x: x, y: y, width: sz, height: sz))
+            }
+        }
+    }
+
+    private static func drawSparkle(_ c: CGContext, t: Double, origin: CGPoint, color: CGColor) {
+        let pulse = 0.45 + 0.55 * abs(sin(t * 2.6))
+        c.saveGState()
+        c.setFillColor(color.copy(alpha: CGFloat(pulse)) ?? color)
+        let s: CGFloat = 2.0
+        c.fill(CGRect(x: origin.x + s, y: origin.y, width: s, height: s * 3))
+        c.fill(CGRect(x: origin.x, y: origin.y + s, width: s * 3, height: s))
+        c.restoreGState()
+    }
+
+    // MARK: - Text
+
+    private static func drawText(_ sc: Scene, x: CGFloat, maxX: CGFloat, bounds: CGRect) {
+        let title = NSAttributedString(string: sc.title, attributes: [
+            .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ])
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+        let sub = NSAttributedString(string: sc.subtitle, attributes: [
+            .paragraphStyle: para,
+            .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+            .foregroundColor: NSColor(white: 1, alpha: 0.6),
+        ])
+        let th = title.size().height
+        let y = bounds.midY - th / 2
+        title.draw(at: NSPoint(x: x, y: y))
+        let titleCol = sc.mood == .working ? workingTitleWidth : title.size().width
+        let subX = x + titleCol + 10
+        sub.draw(
+            with: NSRect(x: subX, y: y + (th - sub.size().height) / 2 + 0.5, width: max(0, maxX - subX), height: sub.size().height),
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
+        )
+    }
+}
