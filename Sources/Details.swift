@@ -122,6 +122,9 @@ struct SessionDetails: Equatable {
     var liveWorkStart: Double = 0
     var liveUpdated: Double = 0
     var liveTool = ""
+    var liveToolDetail = ""     // Specific action target (e.g. "Editing Mascot.swift", "Running git status")
+    var diffAdded = 0
+    var diffRemoved = 0
 
     var modelName: String { ModelCatalog.shared.displayName(for: model) }
 }
@@ -132,6 +135,7 @@ final class TranscriptReader {
         var offset: UInt64 = 0
         var details = SessionDetails()
         var tail = Data()
+        var hasTurnDiff = false
     }
 
     private var cache: [String: Cache] = [:]
@@ -251,14 +255,54 @@ final class TranscriptReader {
                 c.details.liveWorkStart = ts
                 c.details.liveUpdated = ts
                 c.details.liveTool = ""
+                c.details.liveToolDetail = ""
+                c.details.diffAdded = 0
+                c.details.diffRemoved = 0
+                c.hasTurnDiff = false
+
+            case "turn_diff":
+                if let unified = pl["unified_diff"] as? String {
+                    let counts = Self.countDiffLines(unified)
+                    c.hasTurnDiff = true
+                    c.details.diffAdded = counts.added
+                    c.details.diffRemoved = counts.removed
+                    if lineEpoch > 0 { c.details.liveUpdated = max(c.details.liveUpdated, lineEpoch) }
+                }
+
+            case "patch_apply_begin":
+                let ts = lineEpoch > 0 ? lineEpoch : Date().timeIntervalSince1970
+                c.details.liveTool = "apply_patch"
+                if let changes = pl["changes"] as? [String: Any], let firstPath = changes.keys.sorted().first {
+                    c.details.liveToolDetail = "Editing \((firstPath as NSString).lastPathComponent)"
+                } else {
+                    c.details.liveToolDetail = "Editing files"
+                }
+                c.details.liveUpdated = max(c.details.liveUpdated, ts)
 
             case "exec_approval_request", "apply_patch_approval_request", "request_user_input", "elicitation_request":
                 let ts = lineEpoch > 0 ? lineEpoch : Date().timeIntervalSince1970
                 c.details.liveState = "waiting"
                 c.details.liveSince = ts
                 c.details.liveUpdated = ts
-                if pt == "apply_patch_approval_request" { c.details.liveTool = "apply_patch" }
-                else if pt == "exec_approval_request" { c.details.liveTool = "exec" }
+                if pt == "apply_patch_approval_request" {
+                    c.details.liveTool = "apply_patch"
+                    if let changes = pl["changes"] as? [String: Any], let firstPath = changes.keys.sorted().first {
+                        c.details.liveToolDetail = "Edit \((firstPath as NSString).lastPathComponent)"
+                    } else {
+                        c.details.liveToolDetail = "Apply patch"
+                    }
+                } else if pt == "exec_approval_request" {
+                    c.details.liveTool = "exec"
+                    if let arr = pl["command"] as? [String], !arr.isEmpty {
+                        c.details.liveToolDetail = Self.summarizeCommand(arr.joined(separator: " "), prefix: "")
+                    } else if let cmd = pl["command"] as? String, !cmd.isEmpty {
+                        c.details.liveToolDetail = Self.summarizeCommand(cmd, prefix: "")
+                    } else {
+                        c.details.liveToolDetail = "Run command"
+                    }
+                } else {
+                    c.details.liveToolDetail = "Needs your input"
+                }
 
             case "elicitation_abandoned":
                 let ts = lineEpoch > 0 ? lineEpoch : Date().timeIntervalSince1970
@@ -277,6 +321,7 @@ final class TranscriptReader {
                 if c.details.liveState == "working" || c.details.liveState == "waiting" {
                     c.details.liveUpdated = max(c.details.liveUpdated, ts)
                     c.details.liveTool = ""
+                    c.details.liveToolDetail = ""
                 }
 
             case "task_complete":
@@ -288,6 +333,7 @@ final class TranscriptReader {
                 c.details.liveSince = ts
                 c.details.liveUpdated = ts
                 c.details.liveTool = ""
+                c.details.liveToolDetail = ""
                 c.details.lastReply = lineDate ?? Date(timeIntervalSince1970: ts)
 
             case "turn_aborted":
@@ -296,6 +342,7 @@ final class TranscriptReader {
                 c.details.liveSince = ts
                 c.details.liveUpdated = ts
                 c.details.liveTool = ""
+                c.details.liveToolDetail = ""
                 c.details.lastReply = lineDate ?? Date(timeIntervalSince1970: ts)
 
             case "token_count":
@@ -335,17 +382,33 @@ final class TranscriptReader {
             let ts = lineEpoch > 0 ? lineEpoch : Date().timeIntervalSince1970
             switch pt {
             case "custom_tool_call", "function_call", "local_shell_call", "web_search_call":
-                let name = (pl["name"] as? String)
+                let rawName = (pl["name"] as? String)
                     ?? (pt == "local_shell_call" ? "exec" : pt == "web_search_call" ? "web_search" : "")
+                let rawInput: String = (pl["arguments"] as? String)
+                    ?? (pl["input"] as? String)
+                    ?? {
+                        if let action = pl["action"] as? [String: Any],
+                           let cmd = action["command"] as? [String] {
+                            return cmd.joined(separator: " ")
+                        }
+                        return ""
+                    }()
+                let parsed = Self.describeTool(name: rawName, rawInput: rawInput)
                 if c.details.liveState != "done" && c.details.liveState != "idle" {
                     c.details.liveState = "working"
                     if c.details.liveWorkStart == 0 { c.details.liveWorkStart = ts }
                     if c.details.liveSince == 0 { c.details.liveSince = ts }
                 }
-                c.details.liveTool = name
+                c.details.liveTool = parsed.tool
+                c.details.liveToolDetail = parsed.detail
+                if !c.hasTurnDiff {
+                    c.details.diffAdded += parsed.added
+                    c.details.diffRemoved += parsed.removed
+                }
                 c.details.liveUpdated = max(c.details.liveUpdated, ts)
             case "custom_tool_call_output", "function_call_output":
                 c.details.liveTool = ""
+                c.details.liveToolDetail = ""
                 c.details.liveUpdated = max(c.details.liveUpdated, ts)
             default:
                 break
@@ -353,6 +416,128 @@ final class TranscriptReader {
 
         default:
             break
+        }
+    }
+
+    // MARK: - Tool & Diff Extraction Helpers
+
+    private static func countDiffLines(_ text: String) -> (added: Int, removed: Int) {
+        var added = 0
+        var removed = 0
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("***") { continue }
+            if line.hasPrefix("+") { added += 1 }
+            else if line.hasPrefix("-") { removed += 1 }
+        }
+        return (added, removed)
+    }
+
+    static func summarizeCommand(_ cmd: String, prefix: String = "Running ") -> String {
+        var cleaned = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip leading `cd ... && ` or `set -e; ` boilerplate so the actual command shines through.
+        if let range = cleaned.range(of: "&&") {
+            let head = String(cleaned[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if head.hasPrefix("cd ") || head.hasPrefix("export ") {
+                cleaned = String(cleaned[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        let tokens = cleaned.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }).map(String.init)
+        var idx = 0
+        while idx < tokens.count && tokens[idx].contains("=") && !tokens[idx].hasPrefix("-") { idx += 1 }
+        guard idx < tokens.count else { return prefix.isEmpty ? "Command" : "Running command" }
+        let bin = (tokens[idx] as NSString).lastPathComponent
+        var summary = bin
+        if idx + 1 < tokens.count {
+            let arg = tokens[idx + 1]
+            if !arg.hasPrefix("-") && arg != "&&" && arg != "||" && arg != "|" && arg != ";" && arg.count <= 18 {
+                let shortArg = arg.contains("/") ? (arg as NSString).lastPathComponent : arg
+                if !shortArg.isEmpty { summary += " \(shortArg)" }
+            }
+        }
+        if summary.count > 24 { summary = String(summary.prefix(23)) + "…" }
+        return prefix + summary
+    }
+
+    private static func firstRegexMatch(_ pattern: String, in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        let ns = text as NSString
+        guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 1 else { return nil }
+        let r = m.range(at: 1)
+        return r.location != NSNotFound ? ns.substring(with: r) : nil
+    }
+
+    private static func describeTool(name: String, rawInput: String) -> (tool: String, detail: String, added: Int, removed: Int) {
+        // Parse JSON arguments when available.
+        let jsonArgs: [String: Any]? = {
+            guard !rawInput.isEmpty, let data = rawInput.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }()
+
+        // Codex Desktop wraps tool calls inside `exec` JavaScript (`tools.apply_patch(...)`, `tools.exec_command(...)`, etc.).
+        if name == "exec" && jsonArgs == nil && !rawInput.isEmpty {
+            if rawInput.contains("apply_patch") || rawInput.contains("*** Begin Patch") {
+                let file = firstRegexMatch(#"\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+([^\n\\]+)"#, in: rawInput)
+                    .map { ($0.trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent }
+                let counts = countDiffLines(rawInput.replacingOccurrences(of: "\\n", with: "\n"))
+                let detail = file.map { "Editing \($0)" } ?? "Editing files"
+                return ("apply_patch", detail, counts.added, counts.removed)
+            }
+            if let cmd = firstRegexMatch(#"cmd\s*:\s*["']([^"'\n]+)["']"#, in: rawInput) {
+                return ("exec_command", summarizeCommand(cmd), 0, 0)
+            }
+            if let path = firstRegexMatch(#"(?:file_path|path)\s*:\s*["']([^"'\n]+)["']"#, in: rawInput) {
+                let base = (path as NSString).lastPathComponent
+                if rawInput.contains("read_file") { return ("read_file", "Reading \(base)", 0, 0) }
+                if rawInput.contains("grep") { return ("grep_files", "Searching \(base)", 0, 0) }
+            }
+            if rawInput.contains("exec_command") {
+                return ("exec_command", "Running command", 0, 0)
+            }
+        }
+
+        switch name {
+        case "apply_patch":
+            let patch = (jsonArgs?["patch"] as? String) ?? (jsonArgs?["input"] as? String) ?? rawInput
+            let file = firstRegexMatch(#"\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+([^\n]+)"#, in: patch)
+                .map { ($0.trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent }
+            let counts = countDiffLines(patch)
+            return (name, file.map { "Editing \($0)" } ?? "Editing files", counts.added, counts.removed)
+
+        case "Edit", "MultiEdit", "Write", "NotebookEdit":
+            let path = (jsonArgs?["file_path"] as? String) ?? (jsonArgs?["path"] as? String) ?? ""
+            let base = path.isEmpty ? "" : (path as NSString).lastPathComponent
+            var added = 0, removed = 0
+            if let oldStr = jsonArgs?["old_string"] as? String, !oldStr.isEmpty {
+                removed = oldStr.split(separator: "\n", omittingEmptySubsequences: false).count
+            }
+            if let newStr = (jsonArgs?["new_string"] as? String) ?? (jsonArgs?["content"] as? String), !newStr.isEmpty {
+                added = newStr.split(separator: "\n", omittingEmptySubsequences: false).count
+            }
+            let detail = base.isEmpty ? "Editing files" : "Editing \(base)"
+            return (name, detail, added, removed)
+
+        case "exec_command", "shell_command", "shell", "Bash", "local_shell":
+            let cmd = (jsonArgs?["cmd"] as? String) ?? (jsonArgs?["command"] as? String) ?? rawInput
+            let detail = cmd.isEmpty ? "Running command" : summarizeCommand(cmd)
+            return (name, detail, 0, 0)
+
+        case "Read", "read_file", "view_image":
+            let path = (jsonArgs?["file_path"] as? String) ?? (jsonArgs?["path"] as? String) ?? ""
+            let base = path.isEmpty ? "" : (path as NSString).lastPathComponent
+            return (name, base.isEmpty ? "Reading files" : "Reading \(base)", 0, 0)
+
+        case "Grep", "grep_files", "Glob", "find_by_name", "LS", "list_dir":
+            let term = (jsonArgs?["pattern"] as? String) ?? (jsonArgs?["query"] as? String) ?? (jsonArgs?["path"] as? String) ?? ""
+            let shortTerm = term.contains("/") ? (term as NSString).lastPathComponent : term
+            let clipped = shortTerm.count > 18 ? String(shortTerm.prefix(17)) + "…" : shortTerm
+            return (name, clipped.isEmpty ? "Searching code" : "Searching \(clipped)", 0, 0)
+
+        case "web_search", "web_search_call", "WebSearch", "WebFetch":
+            return (name, "Browsing web", 0, 0)
+
+        default:
+            return (name, "", 0, 0)
         }
     }
 }
