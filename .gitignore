@@ -1,0 +1,7 @@
+# Build output (recreate with ./build.sh)
+build/
+
+# Reference screen recordings / scratch assets
+*.mov
+
+.DS_Store
