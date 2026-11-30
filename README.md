@@ -4,7 +4,7 @@ Your Codex pet on your MacBook Touch Bar — showing live **Codex Desktop** & **
 
 Adapted and extended from [Touchbar Claude](https://github.com/nokzon/touchbar-claude) for OpenAI Codex, with automatic sync for the pet you selected in Codex. Support for **Antigravity** and more coding agents coming soon.
 
-![Touchbar Codex Working](assets/state-working.png)
+![Touchbar Codex](assets/cover.jpg)
 
 ---
 
