@@ -64,17 +64,19 @@ wanted = [
     ("UserPromptSubmit", "working"),
     ("PreToolUse", "working"),
     ("PostToolUse", "working"),
-    ("PermissionRequest", "waiting"),
-    ("PreCompact", "working Compacting"),
-    ("PostCompact", "working"),
-    ("Stop", "done"),
-    ("Interrupt", "idle"),
-    ("SessionEnd", "end"),
+    ("PermissionRequest", "waiting-prompt", 60),
+    ("PreCompact", "working Compacting", 5),
+    ("PostCompact", "working", 5),
+    ("Stop", "done", 5),
+    ("Interrupt", "idle", 5),
+    ("SessionEnd", "end", 5),
 ]
 hooks = s.setdefault("hooks", {})
-for ev, st in wanted:
+for item in wanted:
+    ev, st = item[0], item[1]
+    to = item[2] if len(item) > 2 else 5
     groups = [g for g in hooks.get(ev, []) if not any("codexbar-hook" in h.get("command", "") for h in g.get("hooks", []))]
-    groups.append({"hooks": [{"type": "command", "command": cmd(st), "timeout": 5}]})
+    groups.append({"hooks": [{"type": "command", "command": cmd(st), "timeout": to}]})
     hooks[ev] = groups
 json.dump(s, open(p, "w"), indent=2)
 print("Hooks installed in", p)
