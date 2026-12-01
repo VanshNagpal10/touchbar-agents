@@ -2,6 +2,7 @@ import Cocoa
 import QuartzCore
 
 enum Mood: String { case idle, working, waiting, done }
+enum AgentKind: String { case codex, antigravity }
 
 struct SceneAction {
     enum Style { case neutral, approve, deny }
@@ -16,6 +17,7 @@ struct Scene {
     var t: Double          // seconds since this mood started
     var title: String
     var subtitle: String
+    var agent: AgentKind = .codex
     var diffAdded: Int = 0
     var diffRemoved: Int = 0
     var actions: [SceneAction] = []
@@ -274,6 +276,9 @@ enum Renderer {
         return pillW
     }
 
+    private static let agyAccent = rgb(0x8B7CFF)
+    private static let agyCyan = rgb(0x4EE6FF)
+
     private static func drawStage(
         _ c: CGContext,
         bounds: CGRect,
@@ -286,22 +291,23 @@ enum Renderer {
         let stageLeft: CGFloat = compact ? bounds.minX + 1 : bounds.minX + 8
         let petW: CGFloat = compact ? min(compactPetSize.width, bounds.width - 2) : fullPetSize.width
         let petH: CGFloat = compact ? min(compactPetSize.height, bounds.height) : min(fullPetSize.height, bounds.height)
+        let accent = scene.agent == .antigravity ? agyAccent : pet.accentColor
 
         switch scene.mood {
         case .idle:
             let st = idleState(t, compact: compact)
             let x = compact ? bounds.midX - petW / 2 : stageLeft + st.offsetX
-            drawPet(c, sheet: sheet, pet: pet, anim: st.anim, time: st.animTime,
+            drawPet(c, sheet: sheet, pet: pet, agent: scene.agent, anim: st.anim, time: st.animTime,
                     targetBox: CGRect(x: x, y: bounds.maxY - petH, width: petW, height: petH),
                     mood: .idle)
 
         case .working:
             let x = compact ? bounds.midX - petW / 2 : stageLeft + 4
             if !compact {
-                drawCodeStack(c, t: t, baseX: x + petW + 6, groundY: bounds.maxY - 2, accent: pet.accentColor)
-                drawSparks(c, t: t, origin: CGPoint(x: x + petW, y: bounds.maxY - 10), accent: pet.accentColor)
+                drawCodeStack(c, t: t, baseX: x + petW + 6, groundY: bounds.maxY - 2, accent: accent)
+                drawSparks(c, t: t, origin: CGPoint(x: x + petW, y: bounds.maxY - 10), accent: accent)
             }
-            drawPet(c, sheet: sheet, pet: pet, anim: .working, time: t,
+            drawPet(c, sheet: sheet, pet: pet, agent: scene.agent, anim: .working, time: t,
                     targetBox: CGRect(x: x, y: bounds.maxY - petH, width: petW, height: petH),
                     mood: .working)
 
@@ -309,10 +315,10 @@ enum Renderer {
             let waitingW = compact ? min(28, petW) : petW
             let x = compact ? bounds.minX + 1 : stageLeft + 4
             let box = CGRect(x: x, y: bounds.maxY - petH, width: waitingW, height: petH)
-            drawPet(c, sheet: sheet, pet: pet, anim: .waiting, time: t, targetBox: box, mood: .waiting)
+            drawPet(c, sheet: sheet, pet: pet, agent: scene.agent, anim: .waiting, time: t, targetBox: box, mood: .waiting)
             let bubbleX = compact ? bounds.maxX - 13 : x + waitingW + 6
             let bubbleScale: CGFloat = compact ? 1.8 : 2.3
-            drawQuestionBubble(c, t: t, originX: bubbleX, baseY: bounds.minY + 4, px: bubbleScale, color: pet.accentColor)
+            drawQuestionBubble(c, t: t, originX: bubbleX, baseY: bounds.minY + 4, px: bubbleScale, color: accent)
 
         case .done:
             let celebrateDuration = 3.0
@@ -320,14 +326,14 @@ enum Renderer {
             let box = CGRect(x: x, y: bounds.maxY - petH, width: petW, height: petH)
             if t < celebrateDuration {
                 drawConfetti(c, t: t, center: CGPoint(x: box.midX, y: box.midY))
-                drawPet(c, sheet: sheet, pet: pet, anim: .jumping, time: t, targetBox: box, mood: .done)
+                drawPet(c, sheet: sheet, pet: pet, agent: scene.agent, anim: .jumping, time: t, targetBox: box, mood: .done)
             } else {
                 let tf = t - celebrateDuration
                 // Alternate between celebrating (`review`) and waving cheerfully.
                 let cycle = fmod(tf, 2.8)
                 let anim: PetAnim = cycle < 1.8 ? .celebrate : .waving
                 let at = cycle < 1.8 ? cycle : cycle - 1.8
-                drawPet(c, sheet: sheet, pet: pet, anim: anim, time: at, targetBox: box, mood: .done)
+                drawPet(c, sheet: sheet, pet: pet, agent: scene.agent, anim: anim, time: at, targetBox: box, mood: .done)
                 if !compact {
                     drawSparkle(c, t: tf, origin: CGPoint(x: box.maxX + 6, y: bounds.minY + 7), color: Palette.gold)
                 }
@@ -335,17 +341,22 @@ enum Renderer {
         }
     }
 
-    // MARK: - Pet drawing (spritesheet + procedural fallback)
+    // MARK: - Pet drawing (spritesheet + Antigravity Agy + procedural fallback)
 
     private static func drawPet(
         _ c: CGContext,
         sheet: PetSheet?,
         pet: PetInfo,
+        agent: AgentKind,
         anim: PetAnim,
         time: Double,
         targetBox: CGRect,
         mood: Mood
     ) {
+        if agent == .antigravity {
+            drawAgyBot(c, box: targetBox, anim: anim, mood: mood, t: time)
+            return
+        }
         guard let sheet, let cgFrame = sheet.frame(for: anim, at: time) else {
             drawFallbackBot(c, box: targetBox, accent: pet.accentColor, mood: mood, t: time)
             return
@@ -368,6 +379,99 @@ enum Renderer {
         c.translateBy(x: 0, y: drawY + drawH)
         c.scaleBy(x: 1, y: -1)
         c.draw(cgFrame, in: CGRect(x: drawX, y: 0, width: drawW, height: drawH))
+        c.restoreGState()
+    }
+
+    /// Custom Pixel "Agy" Zero-G Astronaut Bot for Antigravity.
+    private static func drawAgyBot(_ c: CGContext, box: CGRect, anim: PetAnim, mood: Mood, t: Double) {
+        let px = min(box.width / 14.0, box.height / 15.0)
+        let hover: CGFloat = {
+            switch mood {
+            case .done: return CGFloat(-abs(sin(t * 7.0)) * 3.0)
+            case .working: return CGFloat(sin(t * 10.0) * 0.6)
+            case .waiting: return CGFloat(sin(t * 3.2) * 1.2)
+            case .idle: return CGFloat(sin(t * 2.4) * 1.5)
+            }
+        }()
+        let w = px * 14
+        let h = px * 14
+        let ox = box.midX - w / 2
+        let oy = box.maxY - h - px * 0.6 + hover
+
+        func fillPx(_ gx: CGFloat, _ gy: CGFloat, _ gw: CGFloat, _ gh: CGFloat, _ color: CGColor) {
+            c.setFillColor(color)
+            c.fill(CGRect(x: ox + gx * px, y: oy + gy * px, width: gw * px, height: gh * px))
+        }
+
+        let white = rgb(0xEFF3FF)
+        let silver = rgb(0xC2CBE0)
+        let suit = rgb(0x7C6BFF)
+        let suitDark = rgb(0x5646CC)
+        let visor = rgb(0x111629)
+        let cyan = agyCyan
+
+        c.saveGState()
+
+        // Antenna + glowing cyan orb tip
+        fillPx(6.5, 0, 1, 1, cyan)
+        fillPx(6.5, 1, 1, 1, suit)
+
+        // Helmet shell (rounded pixel silhouette)
+        fillPx(3, 2, 8, 1, white)
+        fillPx(2, 3, 10, 5, white)
+        fillPx(3, 8, 8, 1, silver)
+
+        // Visor
+        fillPx(3, 4, 8, 3.5, visor)
+
+        // Eyes inside visor
+        let blink = mood == .idle && fmod(t, 3.5) > 3.34
+        if blink {
+            fillPx(4.2, 5.6, 2, 0.7, cyan)
+            fillPx(7.8, 5.6, 2, 0.7, cyan)
+        } else if mood == .done {
+            // Happy ^ ^ eyes
+            fillPx(4.2, 5.2, 2, 0.8, cyan)
+            fillPx(4.2, 5.8, 0.7, 0.6, cyan)
+            fillPx(5.5, 5.8, 0.7, 0.6, cyan)
+            fillPx(7.8, 5.2, 2, 0.8, cyan)
+            fillPx(7.8, 5.8, 0.7, 0.6, cyan)
+            fillPx(9.1, 5.8, 0.7, 0.6, cyan)
+        } else {
+            let lookX: CGFloat = mood == .working ? CGFloat(sin(t * 6.0) * 0.4) : 0
+            fillPx(4.4 + lookX, 4.9, 1.7, 1.8, cyan)
+            fillPx(7.9 + lookX, 4.9, 1.7, 1.8, cyan)
+        }
+
+        // Suit torso + cyan core
+        fillPx(3.5, 9, 7, 3.2, suit)
+        fillPx(6.2, 9.8, 1.6, 1.4, cyan)
+
+        // Arms (waving / raised / typing)
+        if anim == .waving || mood == .waiting {
+            let waveY: CGFloat = anim == .waving ? CGFloat(sin(t * 14) * 0.6) : 0
+            fillPx(1.5, 9.2, 2, 1.4, silver)
+            fillPx(10.5, 6.8 + waveY, 1.8, 2.8, white)
+        } else if mood == .working {
+            let tap = CGFloat(sin(t * 18) * 0.5)
+            fillPx(2, 9.2 + tap, 1.8, 1.5, white)
+            fillPx(10.2, 9.2 - tap, 1.8, 1.5, white)
+            // Floating cyan holo-console
+            fillPx(4.5, 11.4, 5, 0.8, cyan)
+        } else {
+            fillPx(2, 9.2, 1.6, 2.2, silver)
+            fillPx(10.4, 9.2, 1.6, 2.2, silver)
+        }
+
+        // Boots + subtle zero-G thruster glow
+        fillPx(4, 12.2, 2.2, 1.5, suitDark)
+        fillPx(7.8, 12.2, 2.2, 1.5, suitDark)
+        let glowAlpha = 0.35 + 0.35 * abs(sin(t * 4.5))
+        if let gCol = cyan.copy(alpha: CGFloat(glowAlpha)) {
+            fillPx(4.4, 13.9, 1.4, 0.8, gCol)
+            fillPx(8.2, 13.9, 1.4, 0.8, gCol)
+        }
+
         c.restoreGState()
     }
 
