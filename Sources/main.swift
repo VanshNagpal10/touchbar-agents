@@ -1201,7 +1201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let options: [(String, StatusModel.AgentPreference)] = [
             ("Auto (\(activeName))", .auto),
             ("Codex", .codex),
-            ("Antigravity (Agy)", .antigravity),
+            ("Antigravity", .antigravity),
         ]
         for (title, val) in options {
             let it = agentMenu.addItem(withTitle: title, action: #selector(selectAgent(_:)), keyEquivalent: "")
@@ -1213,7 +1213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
-        let mascot = model.activeAgent == .antigravity ? "Agy (Antigravity)" : PetStore.shared.activePet.name
+        let mascot = model.activeAgent == .antigravity ? "Antigravity" : PetStore.shared.activePet.name
         statusLine.title = "\(mascot) · \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
         rebuildAgentMenu()
         rebuildPetMenu()
