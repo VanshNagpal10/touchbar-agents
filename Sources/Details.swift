@@ -71,6 +71,8 @@ struct RateWindow: Equatable {
     var label: String
     var usedPercent: Double
     var resetsAt: Double
+    var customValue: String? = nil
+    var hideReset: Bool = false
 
     static func label(forMinutes m: Int?) -> String {
         guard let m, m > 0 else { return "USAGE" }
@@ -126,7 +128,9 @@ struct SessionDetails: Equatable {
     var diffAdded = 0
     var diffRemoved = 0
 
-    var modelName: String { ModelCatalog.shared.displayName(for: model) }
+    var modelName: String {
+        model.contains(" ") ? model : ModelCatalog.shared.displayName(for: model)
+    }
 }
 
 /// Reads Codex rollout transcripts incrementally (only the bytes appended since the last read).
@@ -598,9 +602,9 @@ enum DetailsRenderer {
         }
 
         func limit(_ w: RateWindow, joined: Bool) {
-            let label = "\(w.label) ↻\(resetIn(w.resetsAt))"
-            let value = "\(Int(w.usedPercent.rounded()))%"
-            let bar = max(44, ceil(width(label, labelFont) - width(value, valueFont)) - 6)
+            let label = w.hideReset ? w.label : "\(w.label) ↻\(resetIn(w.resetsAt))"
+            let value = w.customValue ?? "\(Int(w.usedPercent.rounded()))%"
+            let bar = max(36, ceil(width(label, labelFont) - width(value, valueFont)) - 6)
             chip(label, value, gauge: w.usedPercent / 100, gaugeWidth: bar, joined: joined)
         }
         if let p = l?.primary { limit(p, joined: false) }

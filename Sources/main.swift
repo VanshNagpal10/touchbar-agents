@@ -73,9 +73,14 @@ final class StatusModel {
     static let staleWorking: Double = 20 * 60
     static let sessionWindow: Double = 12 * 3600
 
+    enum AgentPreference: String { case auto, codex, antigravity }
+
     private(set) var mood: Mood = .idle
+    private(set) var activeAgent: AgentKind = .codex
     private(set) var animStart = CACurrentMediaTime()
     private(set) var sessions: [Session] = []
+    private var codexSessions: [Session] = []
+    private let agy = AntigravityMonitor()
     private var lastPoll = 0.0
     private var lastDiscovery = 0.0
     private var lastSqliteSignature = ""
@@ -84,6 +89,11 @@ final class StatusModel {
     private var preview: (mood: Mood, until: Double)?
     private var toast: (text: String, until: Double)?
     var onMoodChange: ((Mood) -> Void)?
+
+    var agentPreference: AgentPreference {
+        get { AgentPreference(rawValue: UserDefaults.standard.string(forKey: "agentPreference") ?? "auto") ?? .auto }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "agentPreference") }
+    }
 
     func showToast(_ text: String, duration: Double = 2.0) {
         toast = (text, CACurrentMediaTime() + duration)
@@ -95,6 +105,7 @@ final class StatusModel {
         lastPoll = now
 
         refreshRolloutCandidatesIfNeeded(now: now)
+        agy.tick()
 
         let hookSessions = Self.readHookSessions()
         var byId: [String: Session] = [:]
@@ -137,7 +148,54 @@ final class StatusModel {
             }
         }
         rolloutDetails = latestRolloutDetails
-        sessions = Array(byId.values)
+        codexSessions = Array(byId.values)
+
+        let agySess: [Session] = agy.conversations.map { c in
+            Session(
+                id: c.id,
+                state: c.status,
+                since: c.since,
+                workStart: c.workStart,
+                updated: c.updated,
+                tool: c.tool,
+                toolDetail: c.toolDetail,
+                diffAdded: c.diffAdded,
+                diffRemoved: c.diffRemoved
+            )
+        }
+
+        let codexMood = Self.computeMood(for: codexSessions)
+        let agyMood = Self.computeMood(for: agySess)
+
+        let chosen: AgentKind
+        switch agentPreference {
+        case .codex:
+            chosen = .codex
+        case .antigravity:
+            chosen = .antigravity
+        case .auto:
+            if agyMood == .waiting && codexMood != .waiting { chosen = .antigravity }
+            else if codexMood == .waiting && agyMood != .waiting { chosen = .codex }
+            else if agyMood == .working && codexMood != .working { chosen = .antigravity }
+            else if codexMood == .working && agyMood != .working { chosen = .codex }
+            else {
+                let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                if front == "com.google.antigravity" { chosen = .antigravity }
+                else if front == "com.openai.codex" { chosen = .codex }
+                else {
+                    let agyMax = agySess.map(\.updated).max() ?? 0
+                    let codexMax = codexSessions.map(\.updated).max() ?? 0
+                    chosen = agyMax > codexMax ? .antigravity : .codex
+                }
+            }
+        }
+
+        if chosen != activeAgent {
+            activeAgent = chosen
+            animStart = CACurrentMediaTime()
+            detailCache = nil
+        }
+        sessions = activeAgent == .antigravity ? agySess : codexSessions
 
         var m = computeMood()
         if let p = preview {
@@ -307,9 +365,14 @@ final class StatusModel {
     }
 
     private func computeMood() -> Mood {
-        if !waiting.isEmpty { return .waiting }
-        if !working.isEmpty { return .working }
-        if !done.isEmpty { return .done }
+        Self.computeMood(for: sessions)
+    }
+
+    private static func computeMood(for list: [Session]) -> Mood {
+        let now = Date().timeIntervalSince1970
+        if list.contains(where: { $0.state == "waiting" }) { return .waiting }
+        if list.contains(where: { $0.state == "working" && now - $0.updated < staleWorking }) { return .working }
+        if list.contains(where: { $0.state == "done" && now - $0.since < doneHold }) { return .done }
         return .idle
     }
 
@@ -332,6 +395,52 @@ final class StatusModel {
 
     func detailInfo() -> (SessionDetails?, Limits?) {
         let now = CACurrentMediaTime()
+        if activeAgent == .antigravity {
+            let sid = focusSession?.id ?? agy.conversations.first?.id
+            if let c = detailCache, now - c.at < 0.8, c.sid == sid { return (c.details, c.limits) }
+            let conv = agy.conversations.first(where: { $0.id == sid }) ?? agy.conversations.first
+            let q = agy.currentQuota()
+            var d = SessionDetails()
+            var l = Limits()
+            if let conv {
+                d.sessionId = conv.id
+                d.model = conv.modelLabel.isEmpty ? "Gemini 4" : conv.modelLabel
+                d.effort = q.planName.isEmpty ? "AGY" : q.planName
+                d.contextTokens = conv.contextTokens
+                d.project = conv.project
+                d.cwd = conv.cwd
+                l.contextLimit = conv.contextLimit
+
+                let key = conv.modelLabel.lowercased()
+                if let mq = q.modelQuotas[key] ?? q.modelQuotas.values.first {
+                    let usedPct = max(0, min(100, (1.0 - mq.remainingFraction) * 100.0))
+                    l.primary = RateWindow(
+                        label: "QUOTA",
+                        usedPercent: usedPct,
+                        resetsAt: mq.resetTime,
+                        hideReset: mq.resetTime <= Date().timeIntervalSince1970
+                    )
+                }
+            } else if !q.planName.isEmpty {
+                d.model = "Antigravity"
+                d.effort = q.planName
+            }
+            if q.monthlyPromptCredits > 0 || q.promptCredits > 0 {
+                let total = max(1, q.monthlyPromptCredits)
+                let usedPct = max(0, min(100, Double(total - q.promptCredits) / Double(total) * 100.0))
+                l.secondary = RateWindow(
+                    label: "CREDITS",
+                    usedPercent: usedPct,
+                    resetsAt: 0,
+                    customValue: "\(q.promptCredits)p/\(q.flowCredits)f",
+                    hideReset: true
+                )
+            }
+            d.limits = l
+            detailCache = (now, sid, d, l)
+            return (d, l)
+        }
+
         let sid = focusSession?.id ?? rolloutDetails.max(by: { $0.value.details.liveUpdated < $1.value.details.liveUpdated })?.key
         if let c = detailCache, now - c.at < 0.8, c.sid == sid { return (c.details, c.limits) }
 
@@ -391,6 +500,10 @@ final class StatusModel {
     // MARK: Jump to the session (tap)
 
     func activateFocusApp() {
+        if activeAgent == .antigravity {
+            agy.focusApp()
+            return
+        }
         var target: NSRunningApplication?
         let sid = focusSession?.id
         if let sid {
@@ -543,6 +656,16 @@ final class StatusModel {
     }
 
     func lastProjectInfo() -> (name: String, path: String)? {
+        if activeAgent == .antigravity {
+            if let sid = focusSession?.id,
+               let conv = agy.conversations.first(where: { $0.id == sid && !$0.cwd.isEmpty }) {
+                return (conv.project, conv.cwd)
+            }
+            if let conv = agy.conversations.first(where: { !$0.cwd.isEmpty }) {
+                return (conv.project, conv.cwd)
+            }
+            return nil
+        }
         if let sid = focusSession?.id {
             if let d = rolloutDetails[sid]?.details, !d.cwd.isEmpty {
                 let name = d.project.isEmpty ? (d.cwd as NSString).lastPathComponent : d.project
@@ -571,6 +694,11 @@ final class StatusModel {
     }
 
     func openNewCodexThread() {
+        if activeAgent == .antigravity {
+            agy.createNewConversation()
+            showToast("Opening new Antigravity chat")
+            return
+        }
         if let url = URL(string: "codex://threads/new"), NSWorkspace.shared.open(url) {
             showToast("Opening new Codex thread")
             return
@@ -644,6 +772,7 @@ final class StatusModel {
                 t: t,
                 title: "Ready",
                 subtitle: activeToast ?? "Waiting for your prompt",
+                agent: activeAgent,
                 actions: actions
             )
 
@@ -659,14 +788,14 @@ final class StatusModel {
             } else if !detail.isEmpty {
                 sub = detail
             } else {
-                sub = "Codex is asking for permission"
+                sub = activeAgent == .antigravity ? "Antigravity is waiting" : "Codex is asking for permission"
             }
             let actions = [
                 SceneAction(id: "allow", title: "✓ Allow", style: .approve),
                 SceneAction(id: "deny", title: "✕ Deny", style: .deny),
                 SceneAction(id: "open", title: "Open", style: .neutral),
             ]
-            return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub, actions: actions)
+            return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub, agent: activeAgent, actions: actions)
 
         case .working:
             let dots = String(repeating: ".", count: Int(t * 2.5) % 4)
@@ -687,7 +816,7 @@ final class StatusModel {
             }
             let seed = Int(working.first?.workStart ?? 0) % SpinnerVerbs.all.count
             let verb = SpinnerVerbs.all[(seed + Int(t / 3.2) * 11) % SpinnerVerbs.all.count]
-            return Scene(mood: .working, t: t, title: verb + dots, subtitle: sub, diffAdded: addLines, diffRemoved: remLines)
+            return Scene(mood: .working, t: t, title: verb + dots, subtitle: sub, agent: activeAgent, diffAdded: addLines, diffRemoved: remLines)
 
         case .done:
             var sub = activeToast ?? "All finished"
@@ -700,7 +829,7 @@ final class StatusModel {
                 addLines = s.diffAdded
                 remLines = s.diffRemoved
             }
-            return Scene(mood: .done, t: t, title: "Done!", subtitle: sub, diffAdded: addLines, diffRemoved: remLines)
+            return Scene(mood: .done, t: t, title: "Done!", subtitle: sub, agent: activeAgent, diffAdded: addLines, diffRemoved: remLines)
         }
     }
 
@@ -872,8 +1001,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     var statusItem: NSStatusItem!
     var timer: Timer?
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let agentMenu = NSMenu()
     let petMenu = NSMenu()
-    private var lastRenderedPetId: String = ""
+    private var lastRenderedIconKey: String = ""
 
     var keepShowing: Bool {
         get { UserDefaults.standard.object(forKey: "keepShowing") as? Bool ?? true }
@@ -969,10 +1099,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private func frame() {
         model.tick()
         checkScreenshot()
-        let activeId = PetStore.shared.activePet.id
-        if activeId != lastRenderedPetId {
-            lastRenderedPetId = activeId
-            statusItem.button?.image = Self.menuIcon()
+        let iconKey = "\(model.activeAgent.rawValue):\(PetStore.shared.activePet.id)"
+        if iconKey != lastRenderedIconKey {
+            lastRenderedIconKey = iconKey
+            statusItem.button?.image = Self.menuIcon(agent: model.activeAgent)
         }
         fullView.needsDisplay = true
         trayView.needsDisplay = true
@@ -1003,8 +1133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        lastRenderedPetId = PetStore.shared.activePet.id
-        statusItem.button?.image = Self.menuIcon()
+        lastRenderedIconKey = "\(model.activeAgent.rawValue):\(PetStore.shared.activePet.id)"
+        statusItem.button?.image = Self.menuIcon(agent: model.activeAgent)
         let menu = NSMenu()
         menu.delegate = self
         statusLine.isEnabled = false
@@ -1021,6 +1151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         auto.target = self
         auto.state = autoShow ? .on : .off
         menu.addItem(.separator())
+
+        let agentItem = menu.addItem(withTitle: "Agent", action: nil, keyEquivalent: "")
+        menu.setSubmenu(agentMenu, for: agentItem)
+        rebuildAgentMenu()
 
         let petItem = menu.addItem(withTitle: "Pet", action: nil, keyEquivalent: "")
         menu.setSubmenu(petMenu, for: petItem)
@@ -1060,18 +1194,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
     }
 
+    private func rebuildAgentMenu() {
+        agentMenu.removeAllItems()
+        let activeName = model.activeAgent == .antigravity ? "Antigravity" : "Codex"
+        let pref = model.agentPreference
+        let options: [(String, StatusModel.AgentPreference)] = [
+            ("Auto (\(activeName))", .auto),
+            ("Codex", .codex),
+            ("Antigravity (Agy)", .antigravity),
+        ]
+        for (title, val) in options {
+            let it = agentMenu.addItem(withTitle: title, action: #selector(selectAgent(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = val.rawValue
+            it.state = (pref == val) ? .on : .off
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
-        let pet = PetStore.shared.activePet.name
-        statusLine.title = "\(pet) · \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+        let mascot = model.activeAgent == .antigravity ? "Agy (Antigravity)" : PetStore.shared.activePet.name
+        statusLine.title = "\(mascot) · \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+        rebuildAgentMenu()
         rebuildPetMenu()
+    }
+
+    @objc private func selectAgent(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let pref = StatusModel.AgentPreference(rawValue: raw) else { return }
+        model.agentPreference = pref
+        model.tick()
+        lastRenderedIconKey = "\(model.activeAgent.rawValue):\(PetStore.shared.activePet.id)"
+        statusItem.button?.image = Self.menuIcon(agent: model.activeAgent)
+        fullView.needsDisplay = true
+        trayView.needsDisplay = true
     }
 
     @objc private func selectPet(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         PetStore.shared.overridePetId = id.isEmpty ? nil : id
-        lastRenderedPetId = PetStore.shared.activePet.id
-        statusItem.button?.image = Self.menuIcon()
+        lastRenderedIconKey = "\(model.activeAgent.rawValue):\(PetStore.shared.activePet.id)"
+        statusItem.button?.image = Self.menuIcon(agent: model.activeAgent)
         fullView.needsDisplay = true
         trayView.needsDisplay = true
     }
@@ -1087,10 +1250,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         model.startPreview(m)
     }
 
-    private static func menuIcon() -> NSImage {
+    private static func menuIcon(agent: AgentKind) -> NSImage {
         let img = NSImage(size: NSSize(width: 24, height: 18), flipped: true) { r in
             guard let c = NSGraphicsContext.current?.cgContext else { return false }
-            Renderer.draw(c, bounds: r, scene: Scene(mood: .idle, t: 0, title: "", subtitle: ""), compact: true)
+            Renderer.draw(c, bounds: r, scene: Scene(mood: .idle, t: 0, title: "", subtitle: "", agent: agent), compact: true)
             return true
         }
         return img
