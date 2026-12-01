@@ -1,8 +1,8 @@
 # Touchbar Codex
 
-Your Codex pet on your MacBook Touch Bar — showing live **Codex Desktop** & **Codex CLI** activity, model & context usage, rate limits, and active project right on the Touch Bar.
+Your Codex & Antigravity companion on your MacBook Touch Bar — showing live **Codex Desktop**, **Codex CLI**, and **Antigravity** activity, context usage, rate limits/quotas, and active project right on the Touch Bar.
 
-Adapted and extended from [Touchbar Claude](https://github.com/nokzon/touchbar-claude) for OpenAI Codex, with automatic sync for the pet you selected in Codex. Support for **Antigravity** and more coding agents coming soon.
+Adapted and extended from [Touchbar Claude](https://github.com/nokzon/touchbar-claude) for OpenAI Codex and Google Antigravity, with automatic sync for the pet you selected in Codex and a custom Zero-G Astronaut Bot for Antigravity.
 
 ![Touchbar Codex](assets/cover.jpg)
 
@@ -10,7 +10,7 @@ Adapted and extended from [Touchbar Claude](https://github.com/nokzon/touchbar-c
 
 ## What it shows
 
-Touchbar Codex tracks both **Codex Desktop (`ChatGPT.app`)** and **Codex CLI** in real time and animates your pet across every stage of a turn:
+Touchbar Codex tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, and **Antigravity** in real time and animates your mascot across every stage of a turn:
 
 - **Ready** (`idle`) — Your pet idles, blinks, strolls across the Touch Bar, and waves while giving you one-tap **Quick Actions** (`+ New`, `Open <project>`, `Details`).
 
@@ -63,10 +63,23 @@ Touchbar Codex automatically syncs with the pet you select in Codex (`~/.codex/c
 
 ---
 
+## Antigravity Support
+
+Touchbar Codex now includes first-class **Antigravity** support with automatic agent switching:
+
+- **Auto-Switch (`Agent → Auto`):** Automatically switches between **Codex** and **Antigravity** based on whichever agent is actively working, waiting, or focused — or lock to either one anytime from the menu bar → **Agent**.
+- **Custom Zero-G Astronaut Bot:** Antigravity gets its own custom pixel-art Zero-G Astronaut Bot on the Touch Bar and menu bar, complete with floating idle, holo-console coding, `?` beacon waiting, and confetti celebration animations.
+- **Live Usage, Quota & Tool Details:**
+  - Live tool targets (`Editing Mascot.swift`, `Running ...`) and `+lines / -lines` diff counts from Antigravity transcripts
+  - **Model & Plan** (e.g. `Gemini 4 Hydrogen`, `Pro`), **Context Window** (`used / 1M`), **Model Quota % + reset countdown**, and **Prompt / Flow Credits** polled directly from Antigravity's local Language Server
+  - **`+ New`** starts a new Antigravity conversation, **`Open <project>`** opens your active Antigravity workspace, and tapping the bot jumps straight back to Antigravity.
+
+---
+
 ## Requirements
 
 - macOS on a MacBook with a Touch Bar
-- [OpenAI Codex](https://openai.com/codex/) (Desktop via `ChatGPT.app` and/or `codex` CLI)
+- [OpenAI Codex](https://openai.com/codex/) (Desktop via `ChatGPT.app` and/or `codex` CLI) and/or **Antigravity**
 - Xcode Command Line Tools (`swiftc`)
 
 ---
