@@ -1,0 +1,447 @@
+import Cocoa
+import QuartzCore
+import SQLite3
+
+/// Discovers Antigravity's local Language Server (`~/.gemini/antigravity/daemon/hub_*.json`),
+/// reads live conversation state (`conversation_summaries.db` + `transcript.jsonl`),
+/// and polls `GetUserStatus` for plan, model quota, and credit limits.
+final class AntigravityMonitor {
+    struct HubConfig {
+        let port: Int
+        let csrfToken: String
+    }
+
+    struct QuotaInfo {
+        var remainingFraction: Double = 1.0
+        var resetTime: Double = 0
+    }
+
+    struct UserQuotaSnapshot {
+        var planName: String = ""
+        var promptCredits: Int = 0
+        var monthlyPromptCredits: Int = 0
+        var flowCredits: Int = 0
+        var monthlyFlowCredits: Int = 0
+        var modelQuotas: [String: QuotaInfo] = [:] // keyed by normalized label
+    }
+
+    struct ConversationState {
+        var id: String = ""
+        var title: String = ""
+        var status: String = ""         // "idle" | "working" | "waiting" | "done"
+        var since: Double = 0
+        var workStart: Double = 0
+        var updated: Double = 0
+        var tool: String = ""
+        var toolDetail: String = ""
+        var diffAdded: Int = 0
+        var diffRemoved: Int = 0
+        var modelSlug: String = ""
+        var modelLabel: String = ""
+        var contextTokens: Int = 0
+        var contextLimit: Int = 1_000_000
+        var project: String = ""
+        var cwd: String = ""
+    }
+
+    static let agyHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity")
+    private let lock = NSLock()
+    private var lastHubCheck = 0.0
+    private var cachedHub: HubConfig?
+    private var lastQuotaFetch = 0.0
+    private var quotaInFlight = false
+    private var quotaSnapshot = UserQuotaSnapshot()
+
+    private var lastDbSignature = ""
+    private var lastDbCheck = 0.0
+    private(set) var conversations: [ConversationState] = []
+    private var transcriptOffsets: [String: UInt64] = [:]
+    private var transcriptCache: [String: ConversationState] = [:]
+    private var transcriptTails: [String: Data] = [:]
+    private var lastDoneById: [String: Double] = [:]
+    private var prevStatusById: [String: String] = [:]
+
+    private let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    func currentQuota() -> UserQuotaSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return quotaSnapshot
+    }
+
+    func tick() {
+        let now = CACurrentMediaTime()
+        refreshHubIfNeeded(now: now)
+        fetchQuotaIfNeeded(now: now)
+        refreshConversationsIfNeeded(now: now)
+    }
+
+    // MARK: - Hub Discovery & Language Server RPC
+
+    private func refreshHubIfNeeded(now: Double) {
+        guard now - lastHubCheck >= 5.0 else { return }
+        lastHubCheck = now
+        let daemonDir = Self.agyHome.appendingPathComponent("daemon")
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: daemonDir.path) else { return }
+        let hubFiles = files.filter { $0.hasPrefix("hub_") && $0.hasSuffix(".json") }
+        var best: (Date, HubConfig)?
+        for f in hubFiles {
+            let url = daemonDir.appendingPathComponent(f)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let mtime = attrs[.modificationDate] as? Date,
+                  let data = try? Data(contentsOf: url),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let port = obj["httpPort"] as? Int,
+                  let token = obj["csrfToken"] as? String else { continue }
+            if best == nil || mtime > best!.0 {
+                best = (mtime, HubConfig(port: port, csrfToken: token))
+            }
+        }
+        cachedHub = best?.1
+    }
+
+    private func fetchQuotaIfNeeded(now: Double) {
+        guard let hub = cachedHub, !quotaInFlight, now - lastQuotaFetch >= 15.0 else { return }
+        lastQuotaFetch = now
+        quotaInFlight = true
+
+        guard let url = URL(string: "http://127.0.0.1:\(hub.port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
+            quotaInFlight = false
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        req.setValue(hub.csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
+        req.httpBody = Data("{}".utf8)
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.quotaInFlight = false
+                self.lock.unlock()
+            }
+            guard let data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let us = root["userStatus"] as? [String: Any] else { return }
+
+            var snap = UserQuotaSnapshot()
+            if let ps = us["planStatus"] as? [String: Any] {
+                if let pi = ps["planInfo"] as? [String: Any] {
+                    snap.planName = pi["planName"] as? String ?? ""
+                    snap.monthlyPromptCredits = (pi["monthlyPromptCredits"] as? NSNumber)?.intValue ?? 0
+                    snap.monthlyFlowCredits = (pi["monthlyFlowCredits"] as? NSNumber)?.intValue ?? 0
+                }
+                snap.promptCredits = (ps["availablePromptCredits"] as? NSNumber)?.intValue ?? 0
+                snap.flowCredits = (ps["availableFlowCredits"] as? NSNumber)?.intValue ?? 0
+            }
+            if let mcd = us["cascadeModelConfigData"] as? [String: Any],
+               let models = mcd["clientModelConfigs"] as? [[String: Any]] {
+                for m in models {
+                    guard let label = m["label"] as? String, !label.isEmpty else { continue }
+                    if let qi = m["quotaInfo"] as? [String: Any],
+                       let rem = (qi["remainingFraction"] as? NSNumber)?.doubleValue {
+                        let resetEpoch = (qi["resetTime"] as? String).flatMap { self.parseDate($0)?.timeIntervalSince1970 } ?? 0
+                        snap.modelQuotas[label.lowercased()] = QuotaInfo(remainingFraction: rem, resetTime: resetEpoch)
+                    }
+                }
+            }
+            self.lock.lock()
+            self.quotaSnapshot = snap
+            self.lock.unlock()
+        }.resume()
+    }
+
+    func createNewConversation() {
+        guard let hub = cachedHub,
+              let url = URL(string: "http://127.0.0.1:\(hub.port)/product.v1.ConversationService/CreateConversation") else {
+            focusApp()
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        req.setValue(hub.csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
+        req.httpBody = Data("{}".utf8)
+        URLSession.shared.dataTask(with: req) { _, _, _ in
+            DispatchQueue.main.async { self.focusApp() }
+        }.resume()
+    }
+
+    func focusApp() {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first {
+            if #available(macOS 14.0, *) {
+                app.activate(options: [.activateAllWindows])
+            } else {
+                app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+            }
+        }
+    }
+
+    // MARK: - SQLite + Transcript Reading
+
+    private func refreshConversationsIfNeeded(now: Double) {
+        let fm = FileManager.default
+        let dbURL = Self.agyHome.appendingPathComponent("conversation_summaries.db")
+        let walURL = Self.agyHome.appendingPathComponent("conversation_summaries.db-wal")
+        let mtimeStr: (String) -> String = { p in
+            guard let attrs = try? fm.attributesOfItem(atPath: p) else { return "0" }
+            let d = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            return "\(Int(d)):\(sz)"
+        }
+        let sig = "\(mtimeStr(dbURL.path))|\(mtimeStr(walURL.path))"
+        guard sig != lastDbSignature || now - lastDbCheck >= 1.5 else { return }
+        lastDbSignature = sig
+        lastDbCheck = now
+
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else { return }
+        defer { sqlite3_close(db) }
+
+        let sql = """
+        SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time
+        FROM conversation_summaries
+        WHERE killed = 0
+        ORDER BY last_modified_time DESC
+        LIMIT 8
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        let wallNow = Date().timeIntervalSince1970
+        var list: [ConversationState] = []
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let str: (Int32) -> String = { idx in
+                guard let p = sqlite3_column_text(stmt, idx) else { return "" }
+                return String(cString: p)
+            }
+            let cid = str(0)
+            guard !cid.isEmpty else { continue }
+            let title = str(1)
+            let rawStatus = str(2)
+            let notIdle = sqlite3_column_int(stmt, 3) != 0
+            let urisJson = str(4)
+            let modEpoch = parseSqliteTimestamp(str(5)) ?? 0
+
+            // Only keep conversations active within the last 12 hours
+            if modEpoch > 0 && wallNow - modEpoch > 12 * 3600 { continue }
+
+            var st = readTranscript(conversationId: cid)
+            st.id = cid
+            if st.title.isEmpty { st.title = title }
+            if let cwd = parseFirstWorkspacePath(urisJson) {
+                st.cwd = cwd
+                st.project = (cwd as NSString).lastPathComponent
+            }
+
+            let isRunning = rawStatus.contains("RUNNING") || notIdle
+            let isWaiting = rawStatus.contains("WAITING")
+            let prev = prevStatusById[cid] ?? ""
+
+            if isWaiting {
+                st.status = "waiting"
+                if st.since == 0 { st.since = wallNow }
+                st.updated = max(st.updated, modEpoch > 0 ? modEpoch : wallNow)
+            } else if isRunning {
+                st.status = "working"
+                if st.workStart == 0 { st.workStart = modEpoch > 0 ? modEpoch : wallNow }
+                if st.since == 0 { st.since = st.workStart }
+                st.updated = max(st.updated, wallNow)
+            } else {
+                if prev == "working" || prev == "waiting" {
+                    lastDoneById[cid] = wallNow
+                }
+                if let doneAt = lastDoneById[cid], wallNow - doneAt < 60 {
+                    st.status = "done"
+                    st.since = doneAt
+                    st.updated = max(st.updated, doneAt)
+                } else {
+                    st.status = "idle"
+                    if st.updated == 0 { st.updated = modEpoch }
+                }
+                st.tool = ""
+                st.toolDetail = ""
+            }
+            prevStatusById[cid] = st.status
+            list.append(st)
+        }
+        conversations = list
+    }
+
+    private func readTranscript(conversationId: String) -> ConversationState {
+        let path = Self.agyHome
+            .appendingPathComponent("brain/\(conversationId)/.system_generated/logs/transcript.jsonl").path
+        var st = transcriptCache[conversationId] ?? ConversationState()
+        guard let fh = FileHandle(forReadingAtPath: path) else { return st }
+        defer { try? fh.close() }
+
+        let size = (try? fh.seekToEnd()) ?? 0
+        var offset = transcriptOffsets[conversationId] ?? 0
+        if size < offset {
+            offset = 0
+            st = ConversationState()
+            transcriptTails[conversationId] = Data()
+        }
+        if size > offset {
+            try? fh.seek(toOffset: offset)
+            let chunk = fh.readDataToEndOfFile()
+            offset += UInt64(chunk.count)
+            let prevTail = transcriptTails[conversationId] ?? Data()
+            var lines = (prevTail + chunk).split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+            transcriptTails[conversationId] = Data(lines.removeLast())
+            for line in lines where !line.isEmpty {
+                applyTranscriptLine(Data(line), to: &st)
+            }
+            transcriptOffsets[conversationId] = offset
+            transcriptCache[conversationId] = st
+        }
+        return st
+    }
+
+    private func applyTranscriptLine(_ line: Data, to st: inout ConversationState) {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        let type = obj["type"] as? String ?? ""
+        let ts = (obj["created_at"] as? String).flatMap { parseDate($0)?.timeIntervalSince1970 } ?? 0
+        if ts > 0 { st.updated = max(st.updated, ts) }
+
+        if type == "USER_INPUT" {
+            if ts > 0 {
+                st.workStart = ts
+                st.since = ts
+            }
+            st.diffAdded = 0
+            st.diffRemoved = 0
+            st.tool = ""
+            st.toolDetail = ""
+            return
+        }
+
+        if let model = obj["model"] as? String, !model.isEmpty {
+            st.modelSlug = model
+            st.modelLabel = Self.formatModelSlug(model)
+            st.contextLimit = model.contains("gemini") ? 1_000_000 : 200_000
+        }
+        let inTok = (obj["input_tokens"] as? Int) ?? 0
+        let cacheTok = (obj["cache_read_tokens"] as? Int) ?? 0
+        if inTok + cacheTok > 0 {
+            st.contextTokens = inTok + cacheTok
+        }
+
+        if let rawToolCalls = obj["tool_calls"] {
+            if let arr = rawToolCalls as? [[String: Any]], let last = arr.last {
+                applyToolCall(last, to: &st)
+            } else if let str = rawToolCalls as? String {
+                extractToolFromText(str, to: &st)
+            }
+        }
+    }
+
+    private func applyToolCall(_ call: [String: Any], to st: inout ConversationState) {
+        let name = call["name"] as? String ?? ""
+        st.tool = name
+        let args = call["args"] as? [String: Any] ?? [:]
+        switch name {
+        case "read_file", "view_file", "view_file_outline", "view_code_item":
+            let p = (args["Path"] as? String) ?? (args["AbsolutePath"] as? String) ?? ""
+            st.toolDetail = p.isEmpty ? "Reading files" : "Reading \((p as NSString).lastPathComponent)"
+        case "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file":
+            let p = (args["Path"] as? String) ?? (args["TargetFile"] as? String) ?? ""
+            st.toolDetail = p.isEmpty ? "Editing files" : "Editing \((p as NSString).lastPathComponent)"
+            if let rep = (args["Replacement"] as? String) ?? (args["ReplacementContent"] as? String) ?? (args["Content"] as? String) ?? (args["CodeContent"] as? String) {
+                st.diffAdded += rep.split(separator: "\n", omittingEmptySubsequences: false).count
+            }
+            if let tgt = (args["Target"] as? String) ?? (args["TargetContent"] as? String) {
+                st.diffRemoved += tgt.split(separator: "\n", omittingEmptySubsequences: false).count
+            }
+        case "run_command":
+            let sum = (args["toolSummary"] as? String) ?? ""
+            let cmd = (args["CommandLine"] as? String) ?? ""
+            if !sum.isEmpty {
+                st.toolDetail = sum
+            } else if !cmd.isEmpty {
+                st.toolDetail = TranscriptReader.summarizeCommand(cmd)
+            } else {
+                st.toolDetail = "Running command"
+            }
+        case "grep_search", "find_by_name", "list_dir":
+            let q = (args["Query"] as? String) ?? (args["Pattern"] as? String) ?? ""
+            st.toolDetail = q.isEmpty ? "Searching code" : "Searching \(q.prefix(16))"
+        case "search_web":
+            st.toolDetail = "Searching web"
+        case "invoke_subagent":
+            st.toolDetail = "Running subagent"
+        default:
+            if !name.isEmpty { st.toolDetail = name }
+        }
+    }
+
+    private func extractToolFromText(_ str: String, to st: inout ConversationState) {
+        // `tool_calls` in transcript.jsonl is sometimes serialized as a Python repr string
+        let patterns: [(String, String)] = [
+            ("edit_file", "Editing"), ("replace_file_content", "Editing"), ("write_file", "Editing"), ("write_to_file", "Editing"),
+            ("read_file", "Reading"), ("view_file", "Reading"),
+            ("run_command", "Running"), ("grep_search", "Searching"), ("invoke_subagent", "Running subagent"),
+        ]
+        for (tok, label) in patterns where str.contains(tok) {
+            st.tool = tok
+            if label == "Editing" || label == "Reading" {
+                if let r = str.range(of: #"/(?:[^/'"\s]+/)*([^/'"\s]+\.[A-Za-z0-9]+)"#, options: .regularExpression) {
+                    let base = (String(str[r]) as NSString).lastPathComponent
+                    st.toolDetail = "\(label) \(base)"
+                    return
+                }
+            }
+            st.toolDetail = label
+            return
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func parseDate(_ s: String) -> Date? {
+        isoFrac.date(from: s) ?? isoPlain.date(from: s)
+    }
+
+    private func parseSqliteTimestamp(_ s: String) -> Double? {
+        // Format: "2026-12-01 15:59:47.172509+00:00"
+        let trimmed = s.replacingOccurrences(of: " ", with: "T")
+        return parseDate(trimmed)?.timeIntervalSince1970
+    }
+
+    private func parseFirstWorkspacePath(_ jsonStr: String) -> String? {
+        guard let data = jsonStr.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [String],
+              let first = arr.first,
+              let url = URL(string: first) else { return nil }
+        return url.path
+    }
+
+    static func formatModelSlug(_ slug: String) -> String {
+        let parts = slug.split(separator: "-").map(String.init)
+        guard !parts.isEmpty else { return slug }
+        if parts.count >= 4 && parts[0] == "gemini" {
+            let ver = parts[1]
+            let family = parts[2].prefix(1).uppercased() + parts[2].dropFirst()
+            let tier = parts[3].prefix(1).uppercased() + parts[3].dropFirst()
+            return "Gemini \(ver) \(family) (\(tier))"
+        }
+        return parts.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+    }
+}
