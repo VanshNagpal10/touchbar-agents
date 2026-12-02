@@ -132,6 +132,44 @@ p.terminate()
 PY
 fi
 
+if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; then
+  CLAUDE_HOOK_DIR="$HOME/.claude/claudebar"
+  CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+  mkdir -p "$CLAUDE_HOOK_DIR" "$HOME/.claude"
+  cp hooks/claudebar-hook.sh "$CLAUDE_HOOK_DIR/claudebar-hook.sh"
+  cp hooks/claudebar-statusline.sh "$CLAUDE_HOOK_DIR/claudebar-statusline.sh"
+  chmod +x "$CLAUDE_HOOK_DIR/claudebar-hook.sh" "$CLAUDE_HOOK_DIR/claudebar-statusline.sh"
+  [ -f "$CLAUDE_SETTINGS" ] && cp "$CLAUDE_SETTINGS" "$CLAUDE_SETTINGS.claudebar-backup"
+  python3 - "$CLAUDE_SETTINGS" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+s = json.load(open(p)) if os.path.exists(p) else {}
+cmd = lambda st: '"$HOME/.claude/claudebar/claudebar-hook.sh" ' + st
+wanted = [
+    ("SessionStart", "idle", None, 5),
+    ("UserPromptSubmit", "working", None, 5),
+    ("PreToolUse", "working", "*", 5),
+    ("PostToolUse", "working", "*", 5),
+    ("PermissionRequest", "waiting-prompt", "*", 60),
+    ("PreCompact", "working Compacting", None, 5),
+    ("Stop", "done", None, 5),
+    ("SessionEnd", "end", None, 5),
+]
+hooks = s.setdefault("hooks", {})
+for ev, st, matcher, to in wanted:
+    groups = [g for g in hooks.get(ev, []) if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
+    entry = {"hooks": [{"type": "command", "command": cmd(st), "timeout": to}]}
+    if matcher:
+        entry["matcher"] = matcher
+    groups.append(entry)
+    hooks[ev] = groups
+if "statusLine" not in s:
+    s["statusLine"] = {"type": "command", "command": '"$HOME/.claude/claudebar/claudebar-statusline.sh"'}
+json.dump(s, open(p, "w"), indent=2)
+print("Claude Code hooks updated in", p)
+PY
+fi
+
 if [ "$1" = "--login" ]; then
   mkdir -p "$HOME/Library/LaunchAgents"
   cat > "$AGENT" <<PLIST
