@@ -102,6 +102,7 @@ final class AntigravityMonitor {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let port = obj["httpPort"] as? Int,
                   let token = obj["csrfToken"] as? String else { continue }
+            if let pid = obj["pid"] as? Int, pid > 0, kill(pid_t(pid), 0) != 0 { continue }
             if best == nil || mtime > best!.0 {
                 best = (mtime, HubConfig(port: port, csrfToken: token))
             }
@@ -165,21 +166,12 @@ final class AntigravityMonitor {
     }
 
     func createNewConversation() {
-        guard let hub = cachedHub,
-              let url = URL(string: "http://127.0.0.1:\(hub.port)/product.v1.ConversationService/CreateConversation") else {
-            focusApp()
+        // `antigravity://open` triggers `deepLinkListener` -> `goToHome` (New Conversation composer)
+        // and brings the Antigravity window to the foreground.
+        if let url = URL(string: "antigravity://open"), NSWorkspace.shared.open(url) {
             return
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 3.0
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-        req.setValue(hub.csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
-        req.httpBody = Data("{}".utf8)
-        URLSession.shared.dataTask(with: req) { _, _, _ in
-            DispatchQueue.main.async { self.focusApp() }
-        }.resume()
+        focusApp()
     }
 
     func focusApp() {
