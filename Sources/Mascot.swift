@@ -212,8 +212,8 @@ enum Renderer {
                 fill = pressed ? rgb(0xA2312C) : rgb(0xC93E38)
                 stroke = pulsing ? CGColor(gray: 0, alpha: 0.55) : CGColor(srgbRed: 1.0, green: 0.55, blue: 0.52, alpha: 0.30)
             case .neutral:
-                fill = pressed ? rgb(0x3A3D47) : rgb(0x262830)
-                stroke = CGColor(gray: 1, alpha: 0.16)
+                fill = pressed ? rgb(0x3E404A) : rgb(0x282930)
+                stroke = pulsing ? CGColor(gray: 0, alpha: 0.45) : nil
             }
 
             let radius: CGFloat = action.style == .neutral ? 6 : 7
