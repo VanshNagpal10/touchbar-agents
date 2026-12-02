@@ -73,7 +73,7 @@ final class StatusModel {
     static let staleWorking: Double = 20 * 60
     static let sessionWindow: Double = 12 * 3600
 
-    enum AgentPreference: String { case auto, codex, antigravity }
+    enum AgentPreference: String { case auto, codex, antigravity, claude }
 
     private(set) var mood: Mood = .idle
     private(set) var activeAgent: AgentKind = .codex
@@ -82,6 +82,7 @@ final class StatusModel {
     private(set) var sessions: [Session] = []
     private var codexSessions: [Session] = []
     private let agy = AntigravityMonitor()
+    private let claude = ClaudeMonitor()
     private var lastPoll = 0.0
     private var lastDiscovery = 0.0
     private var lastSqliteSignature = ""
@@ -107,6 +108,7 @@ final class StatusModel {
 
         refreshRolloutCandidatesIfNeeded(now: now)
         agy.tick()
+        claude.tick()
 
         let hookSessions = Self.readHookSessions()
         var byId: [String: Session] = [:]
@@ -165,8 +167,25 @@ final class StatusModel {
             )
         }
 
-        let codexMood = Self.computeMood(for: codexSessions)
-        let agyMood = Self.computeMood(for: agySess)
+        let claudeSess: [Session] = claude.sessions.map { c in
+            Session(
+                id: c.id,
+                state: c.state,
+                since: c.since,
+                workStart: c.workStart,
+                updated: c.updated,
+                tool: c.tool,
+                toolDetail: c.toolDetail,
+                diffAdded: c.diffAdded,
+                diffRemoved: c.diffRemoved
+            )
+        }
+
+        let candidatesByAgent: [(AgentKind, Mood, [Session])] = [
+            (.codex, Self.computeMood(for: codexSessions), codexSessions),
+            (.antigravity, Self.computeMood(for: agySess), agySess),
+            (.claude, Self.computeMood(for: claudeSess), claudeSess),
+        ]
 
         let chosen: AgentKind
         switch agentPreference {
@@ -174,19 +193,31 @@ final class StatusModel {
             chosen = .codex
         case .antigravity:
             chosen = .antigravity
+        case .claude:
+            chosen = .claude
         case .auto:
-            if agyMood == .waiting && codexMood != .waiting { chosen = .antigravity }
-            else if codexMood == .waiting && agyMood != .waiting { chosen = .codex }
-            else if agyMood == .working && codexMood != .working { chosen = .antigravity }
-            else if codexMood == .working && agyMood != .working { chosen = .codex }
-            else {
-                let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-                if front == "com.google.antigravity" { chosen = .antigravity }
-                else if front == "com.openai.codex" { chosen = .codex }
-                else {
-                    let agyMax = agySess.map(\.updated).max() ?? 0
-                    let codexMax = codexSessions.map(\.updated).max() ?? 0
-                    chosen = agyMax > codexMax ? .antigravity : .codex
+            let waitingAgents = candidatesByAgent.filter { $0.1 == .waiting }
+            let workingAgents = candidatesByAgent.filter { $0.1 == .working }
+            if let topWait = waitingAgents.max(by: { ($0.2.map(\.updated).max() ?? 0) < ($1.2.map(\.updated).max() ?? 0) }) {
+                chosen = topWait.0
+            } else if let topWork = workingAgents.max(by: { ($0.2.map(\.updated).max() ?? 0) < ($1.2.map(\.updated).max() ?? 0) }) {
+                chosen = topWork.0
+            } else {
+                let front = NSWorkspace.shared.frontmostApplication
+                let bid = front?.bundleIdentifier ?? ""
+                if bid == "com.google.antigravity" {
+                    chosen = .antigravity
+                } else if bid == "com.openai.codex" {
+                    chosen = .codex
+                } else if bid == "com.anthropic.claudefordesktop" ||
+                            (front != nil && !claudeSess.isEmpty &&
+                             claude.focusTargetApp(for: nil)?.processIdentifier == front?.processIdentifier) {
+                    chosen = .claude
+                } else if let latest = candidatesByAgent.max(by: { ($0.2.map(\.updated).max() ?? 0) < ($1.2.map(\.updated).max() ?? 0) }),
+                          (latest.2.map(\.updated).max() ?? 0) > 0 {
+                    chosen = latest.0
+                } else {
+                    chosen = .codex
                 }
             }
         }
@@ -196,7 +227,11 @@ final class StatusModel {
             animStart = CACurrentMediaTime()
             detailCache = nil
         }
-        sessions = activeAgent == .antigravity ? agySess : codexSessions
+        switch activeAgent {
+        case .antigravity: sessions = agySess
+        case .claude: sessions = claudeSess
+        case .codex: sessions = codexSessions
+        }
 
         var m = computeMood()
         if let p = preview {
@@ -408,6 +443,29 @@ final class StatusModel {
 
     func detailInfo() -> (SessionDetails?, Limits?) {
         let now = CACurrentMediaTime()
+        if activeAgent == .claude {
+            let sid = focusSession?.id ?? claude.sessions.max(by: { $0.updated < $1.updated })?.id
+            if let c = detailCache, now - c.at < 0.8, c.sid == sid { return (c.details, c.limits) }
+            let cs = claude.sessions.first(where: { $0.id == sid }) ?? claude.sessions.max(by: { $0.updated < $1.updated })
+            var d: SessionDetails?
+            if let cs {
+                var info = SessionDetails()
+                info.sessionId = cs.id
+                info.model = ClaudeMonitor.prettyModel(cs.model)
+                info.effort = cs.effort
+                info.contextTokens = cs.contextTokens
+                info.lastReply = cs.lastReply
+                info.project = cs.project
+                info.branch = cs.branch
+                info.cwd = cs.cwd
+                info.limits = cs.limits
+                d = info
+            }
+            let l = d?.limits
+            detailCache = (now, sid, d, l)
+            return (d, l)
+        }
+
         if activeAgent == .antigravity {
             let sid = focusSession?.id ?? agy.conversations.first?.id
             if let c = detailCache, now - c.at < 0.8, c.sid == sid { return (c.details, c.limits) }
@@ -517,13 +575,19 @@ final class StatusModel {
         if let target = focusTargetApp() {
             return front.processIdentifier == target.processIdentifier || front.bundleIdentifier == target.bundleIdentifier
         }
-        let expected = activeAgent == .antigravity ? "com.google.antigravity" : "com.openai.codex"
-        return front.bundleIdentifier == expected
+        switch activeAgent {
+        case .antigravity: return front.bundleIdentifier == "com.google.antigravity"
+        case .claude: return front.bundleIdentifier == "com.anthropic.claudefordesktop"
+        case .codex: return front.bundleIdentifier == "com.openai.codex"
+        }
     }
 
     private func focusTargetApp() -> NSRunningApplication? {
         if activeAgent == .antigravity {
             return NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first
+        }
+        if activeAgent == .claude {
+            return claude.focusTargetApp(for: focusSession?.id)
         }
         var target: NSRunningApplication?
         let sid = focusSession?.id
@@ -599,8 +663,9 @@ final class StatusModel {
         }
 
         let targetSession = waiting.sorted(by: { $0.updated > $1.updated }).first ?? focusSession
-        let pendingDir = Self.dir.deletingLastPathComponent().appendingPathComponent("pending")
-        let decisionDir = Self.dir.deletingLastPathComponent().appendingPathComponent("decisions")
+        let barBase = activeAgent == .claude ? ClaudeMonitor.barDir : Self.dir.deletingLastPathComponent()
+        let pendingDir = barBase.appendingPathComponent("pending")
+        let decisionDir = barBase.appendingPathComponent("decisions")
         let fm = FileManager.default
 
         // Resolve hook-backed PermissionRequest IPC if a pending request file exists.
@@ -679,6 +744,17 @@ final class StatusModel {
     }
 
     func lastProjectInfo() -> (name: String, path: String)? {
+        if activeAgent == .claude {
+            if let sid = focusSession?.id,
+               let cs = claude.sessions.first(where: { $0.id == sid && !$0.cwd.isEmpty }) {
+                return (cs.project.isEmpty ? (cs.cwd as NSString).lastPathComponent : cs.project, cs.cwd)
+            }
+            if let cs = claude.sessions.filter({ !$0.cwd.isEmpty }).max(by: { $0.updated < $1.updated }) {
+                return (cs.project.isEmpty ? (cs.cwd as NSString).lastPathComponent : cs.project, cs.cwd)
+            }
+            return nil
+        }
+
         if activeAgent == .antigravity {
             if let sid = focusSession?.id,
                let conv = agy.conversations.first(where: { $0.id == sid && !$0.cwd.isEmpty }) {
@@ -717,6 +793,12 @@ final class StatusModel {
     }
 
     func openNewCodexThread() {
+        if activeAgent == .claude {
+            claude.openNewSession()
+            showToast("Opening new Claude session")
+            return
+        }
+
         if activeAgent == .antigravity {
             agy.createNewConversation()
             showToast("Opening new Antigravity chat")
@@ -811,7 +893,11 @@ final class StatusModel {
             } else if !detail.isEmpty {
                 sub = detail
             } else {
-                sub = activeAgent == .antigravity ? "Antigravity is waiting" : "Codex is asking for permission"
+                switch activeAgent {
+                case .antigravity: sub = "Antigravity is waiting"
+                case .claude: sub = "Claude is asking for permission"
+                case .codex: sub = "Codex is asking for permission"
+                }
             }
             let actions = [
                 SceneAction(id: "allow", title: "✓ Allow", style: .approve),
@@ -1232,12 +1318,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func rebuildAgentMenu() {
         agentMenu.removeAllItems()
-        let activeName = model.activeAgent == .antigravity ? "Antigravity" : "Codex"
+        let activeName: String = switch model.activeAgent {
+        case .codex: "Codex"
+        case .antigravity: "Antigravity"
+        case .claude: "Claude Code"
+        }
         let pref = model.agentPreference
         let options: [(String, StatusModel.AgentPreference)] = [
             ("Auto (\(activeName))", .auto),
             ("Codex", .codex),
             ("Antigravity", .antigravity),
+            ("Claude Code", .claude),
         ]
         for (title, val) in options {
             let it = agentMenu.addItem(withTitle: title, action: #selector(selectAgent(_:)), keyEquivalent: "")
@@ -1249,7 +1340,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
-        let mascot = model.activeAgent == .antigravity ? "Antigravity" : PetStore.shared.activePet.name
+        let mascot: String = switch model.activeAgent {
+        case .antigravity: "Antigravity"
+        case .claude: "Claude"
+        case .codex: PetStore.shared.activePet.name
+        }
         statusLine.title = "\(mascot) · \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
         rebuildAgentMenu()
         rebuildPetMenu()
