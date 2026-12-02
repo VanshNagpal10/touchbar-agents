@@ -56,9 +56,9 @@ TouchBar Agents tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, **Antig
     - **Context window usage** (`used / limit` + color gauge)
     - **Plan rate limits & quotas** (`5 HOURS`, `WEEK`, `MONTH` or model quota + credits with reset countdowns & gauges)
     - **Project & git branch**
-  - **Model & Reasoning Effort Quick-Toggle (`Low` / `Medium` / `High` / `XHigh`):**
-    - **Codex:** Tap the **`MODEL · <EFFORT> ↻`** pill inside Session Details to cycle `model_reasoning_effort` (`low` → `medium` → `high` → `xhigh`) in `~/.codex/config.toml` via `codex app-server` (`config/batchWrite`), showing immediate inline feedback (`EFFORT → <LEVEL> ✓`) without opening settings.
-    - **Claude Code:** Tap the **`MODEL · <EFFORT> ↻`** pill inside Session Details to cycle `effortLevel` (`low` / `medium` / `high` / `xhigh`) atomically in `~/.claude/settings.json` with synced transcript and statusline state.
+  - **Model Switcher & Reasoning Effort Quick-Toggle (`Low` / `Med` / `High` / `XHigh`):**
+    - **Codex:** Tap the **`MODEL ▾`** button inside Session Details to open an inline Touch Bar model picker showing all models available on your account (`model/list` & `~/.codex/models_cache.json`, e.g. `GPT-6-Luna`, `GPT-5.6-Terra`, `GPT-5.6-Luna`) and switch `model` in `~/.codex/config.toml` via `codex app-server` (`config/batchWrite`), or tap **`EFFORT ↻`** to cycle `model_reasoning_effort` (`low` → `medium` → `high` → `xhigh`) with immediate inline feedback (`SAVED ✓`).
+    - **Claude Code:** Tap **`MODEL ▾`** inside Session Details to pick between `Opus`, `Sonnet`, and `Haiku` (or custom configured models) in `~/.claude/settings.json`, or tap **`EFFORT ↻`** to cycle `effortLevel` (`low` / `medium` / `high` / `xhigh`) atomically with synced transcript and statusline state.
   - **Antigravity Live Multi-Model Quotas:**
     - Tap the **`MODEL`** or **`QUOTA`** pill inside Antigravity Session Details to open an inline Touch Bar view showing live remaining quota `%`, color-coded gauges, active-model indicator (`•`), and reset timers across all models from `GetUserStatus` (e.g., `Gemini 4 Hydrogen`, `Gemini 4 Carbon`, `Gemini 4 Neon`, `Claude Opus 5.5`, `Claude Sonnet 5.5`).
     - Tap **`‹ Back`** to return to Session Details, tap the mascot on the left (`pt.x < 50`) to jump to Antigravity, or tap elsewhere on the details strip (`pt.x >= 50`) to close back to the main bar.
@@ -72,7 +72,7 @@ TouchBar Agents tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, **Antig
 ### Codex
 You can choose from **all 9 built-in Codex pets** (`Codex`, `Dewey`, `Fireball`, `Hoots`, `Rocky`, `Seedy`, `Stacky`, `BSOD`, `Null Signal`) plus any custom pets in `~/.codex/pets/`.
 
-- **Config Sync & Quick-Toggle:** Automatically syncs with your active pet in `~/.codex/config.toml` (`selected-avatar-id`), and lets you cycle `model_reasoning_effort` (`low` / `medium` / `high` / `xhigh`) right from the Session Details **`MODEL`** pill via `codex app-server` (`config/batchWrite`).
+- **Config Sync & Quick-Toggles:** Automatically syncs with your active pet in `~/.codex/config.toml` (`selected-avatar-id`), lets you switch between all account-available Codex models (`GPT-6-Luna`, `GPT-5.6-Terra`, `GPT-5.6-Luna`, etc.) right from the Session Details **`MODEL ▾`** button, and cycles `model_reasoning_effort` (`low` / `medium` / `high` / `xhigh`) from the **`EFFORT ↻`** button via `codex app-server` (`config/batchWrite`).
 - **Desktop + CLI Tracking:** Monitors Codex Desktop (`ChatGPT.app`) SQLite + `.jsonl` rollouts alongside Codex CLI `hooks.json` events, line diffs, and `✓ Allow` / `✕ Deny` approvals.
 
 | | |
@@ -102,7 +102,7 @@ TouchBar Agents also supports **Claude Code** out of the box alongside Codex and
 
 - **Iconic Clay-Orange Pixel Mascot:** Shows the classic Claude Code pixel mascot in clay orange (`#D97757`) on both the menu bar and Touch Bar.
 - **Interactive Permission Prompts & Tool Targets:** Displays live tool targets (`Editing ...`, `Running ...`), line diff badges, and **`✓ Allow` / `✕ Deny` / `Open`** actions directly on the Touch Bar via Claude Code `PermissionRequest` hooks.
-- **Usage, Effort Quick-Toggle & Transcript Telemetry:** Shows active model & effort (`perTurnEffort` / statusline / `~/.claude/settings.json`), context window fill, and `5 HOURS` / `WEEK` rate limits, supports cycling `effortLevel` (`low` / `medium` / `high` / `xhigh`) right from the Session Details **`MODEL`** pill, and includes **`+ New`** to open a fresh Claude Code session.
+- **Usage, Model & Effort Quick-Toggles:** Shows active model & effort (`perTurnEffort` / statusline / `~/.claude/settings.json`), context window fill, and `5 HOURS` / `WEEK` rate limits, supports switching models (`MODEL ▾`) and cycling `effortLevel` (`EFFORT ↻`: `low` / `medium` / `high` / `xhigh`) right from Session Details, and includes **`+ New`** to open a fresh Claude Code session.
 
 ---
 
