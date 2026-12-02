@@ -35,7 +35,7 @@ PY
   fi
 done
 
-swiftc -O -module-cache-path /tmp/touchbar-agents-module-cache -o "$APP/Contents/MacOS/TouchBarAgents" Sources/*.swift -framework Cocoa -framework QuartzCore -framework ImageIO -lsqlite3
+swiftc -O -module-cache-path /tmp/touchbar-agents-module-cache -o "$APP/Contents/MacOS/TouchBarAgents" Sources/*.swift -framework Cocoa -framework QuartzCore -framework ImageIO -framework UserNotifications -lsqlite3
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

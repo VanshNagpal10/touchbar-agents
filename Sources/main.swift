@@ -1,6 +1,7 @@
 import Cocoa
 import QuartzCore
 import SQLite3
+import UserNotifications
 
 // MARK: - Private Touch Bar API (same DFR calls used by Pock / MTMR / Touchbar Claude)
 
@@ -72,6 +73,8 @@ final class StatusModel {
     static let doneHold: Double = 60
     static let staleWorking: Double = 20 * 60
     static let sessionWindow: Double = 12 * 3600
+    static let effortCycle = ["low", "medium", "high", "xhigh"]
+    static let availableAlertSounds = ["Auto", "Glass", "Tink", "Pop", "Ping", "Purr", "Submarine"]
 
     enum AgentPreference: String { case auto, codex, antigravity, claude }
 
@@ -92,9 +95,52 @@ final class StatusModel {
     private var toast: (text: String, until: Double)?
     var onMoodChange: ((Mood) -> Void)?
 
+    // Codex config & interactive effort state
+    private var codexConfigCheck = 0.0
+    private var codexConfigMTime: Date?
+    private var codexConfiguredModel = ""
+    private var codexConfiguredEffort = ""
+    private var optimisticCodexEffort: (value: String, until: Double)?
+    private var codexWriteSeq = 0
+    private let codexConfigQueue = DispatchQueue(label: "com.touchbaragents.codex-config")
+    private(set) var detailsFeedback: (text: String, until: Double, isError: Bool)?
+
+    // Background alert tracking & debouncing
+    private let wallLaunchTime = Date().timeIntervalSince1970
+    private var alertInitialized = false
+    private var prevSessionStates: [String: (state: String, since: Double, lastSeen: Double)] = [:]
+    private var alertedEpisodes: [String: Double] = [:]
+    private var lastAlertByAgentState: [String: Double] = [:]
+    private var activeAlertSound: NSSound?
+
     var agentPreference: AgentPreference {
         get { AgentPreference(rawValue: UserDefaults.standard.string(forKey: "agentPreference") ?? "auto") ?? .auto }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "agentPreference") }
+    }
+
+    var alertSoundEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "alertSoundEnabled") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "alertSoundEnabled") }
+    }
+
+    var alertBannerEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "alertBannerEnabled") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "alertBannerEnabled") }
+    }
+
+    var alertOnDone: Bool {
+        get { UserDefaults.standard.object(forKey: "alertOnDone") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "alertOnDone") }
+    }
+
+    var alertOnWaiting: Bool {
+        get { UserDefaults.standard.object(forKey: "alertOnWaiting") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "alertOnWaiting") }
+    }
+
+    var alertSoundName: String {
+        get { UserDefaults.standard.string(forKey: "alertSoundName") ?? "Auto" }
+        set { UserDefaults.standard.set(newValue, forKey: "alertSoundName") }
     }
 
     func showToast(_ text: String, duration: Double = 2.0) {
@@ -106,6 +152,7 @@ final class StatusModel {
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
 
+        refreshCodexConfigIfNeeded(now: now)
         refreshRolloutCandidatesIfNeeded(now: now)
         agy.tick()
         claude.tick()
@@ -232,6 +279,14 @@ final class StatusModel {
         case .claude: sessions = claudeSess
         case .codex: sessions = codexSessions
         }
+
+        evaluateAlerts(
+            codex: codexSessions,
+            antigravity: agySess,
+            claude: claudeSess,
+            now: now,
+            wallNow: wallNow
+        )
 
         var m = computeMood()
         if let p = preview {
@@ -447,18 +502,24 @@ final class StatusModel {
             let sid = focusSession?.id ?? claude.sessions.max(by: { $0.updated < $1.updated })?.id
             if let c = detailCache, now - c.at < 0.8, c.sid == sid { return (c.details, c.limits) }
             let cs = claude.sessions.first(where: { $0.id == sid }) ?? claude.sessions.max(by: { $0.updated < $1.updated })
+            let (resolvedModel, resolvedEffort) = claude.effectiveModelAndEffort(for: cs)
             var d: SessionDetails?
             if let cs {
                 var info = SessionDetails()
                 info.sessionId = cs.id
-                info.model = ClaudeMonitor.prettyModel(cs.model)
-                info.effort = cs.effort
+                info.model = resolvedModel.isEmpty ? "Claude" : resolvedModel
+                info.effort = resolvedEffort
                 info.contextTokens = cs.contextTokens
                 info.lastReply = cs.lastReply
                 info.project = cs.project
                 info.branch = cs.branch
                 info.cwd = cs.cwd
                 info.limits = cs.limits
+                d = info
+            } else if !resolvedModel.isEmpty || !resolvedEffort.isEmpty {
+                var info = SessionDetails()
+                info.model = resolvedModel.isEmpty ? "Claude" : resolvedModel
+                info.effort = resolvedEffort
                 d = info
             }
             let l = d?.limits
@@ -481,20 +542,18 @@ final class StatusModel {
                 d.project = conv.project
                 d.cwd = conv.cwd
                 l.contextLimit = conv.contextLimit
-
-                let key = conv.modelLabel.lowercased()
-                if let mq = q.modelQuotas[key] ?? q.modelQuotas.values.first {
-                    let usedPct = max(0, min(100, (1.0 - mq.remainingFraction) * 100.0))
-                    l.primary = RateWindow(
-                        label: "QUOTA",
-                        usedPercent: usedPct,
-                        resetsAt: mq.resetTime,
-                        hideReset: mq.resetTime <= Date().timeIntervalSince1970
-                    )
-                }
-            } else if !q.planName.isEmpty {
+            } else if !q.planName.isEmpty || !q.orderedModels.isEmpty {
                 d.model = "Antigravity"
-                d.effort = q.planName
+                d.effort = q.planName.isEmpty ? "AGY" : q.planName
+            }
+            if let mq = AntigravityMonitor.quotaForModel(slug: conv?.modelSlug ?? "", label: conv?.modelLabel ?? "", in: q) {
+                let usedPct = max(0, min(100, (1.0 - mq.remainingFraction) * 100.0))
+                l.primary = RateWindow(
+                    label: "QUOTA",
+                    usedPercent: usedPct,
+                    resetsAt: mq.resetTime,
+                    hideReset: mq.resetTime <= Date().timeIntervalSince1970
+                )
             }
             if q.monthlyPromptCredits > 0 || q.promptCredits > 0 {
                 let total = max(1, q.monthlyPromptCredits)
@@ -512,6 +571,7 @@ final class StatusModel {
             return (d, l)
         }
 
+        refreshCodexConfigIfNeeded(now: now)
         let sid = focusSession?.id ?? rolloutDetails.max(by: { $0.value.details.liveUpdated < $1.value.details.liveUpdated })?.key
         if let c = detailCache, now - c.at < 0.8, c.sid == sid { return (c.details, c.limits) }
 
@@ -538,11 +598,273 @@ final class StatusModel {
             if lines.count > 4, !lines[4].isEmpty { info.project = lines[4] }
             if lines.count > 5, !lines[5].isEmpty { info.branch = lines[5] }
             if lines.count > 6, !lines[6].isEmpty, info.model.isEmpty { info.model = lines[6] }
+            if info.model.isEmpty && !codexConfiguredModel.isEmpty { info.model = codexConfiguredModel }
+            info.effort = effectiveCodexEffort(sessionEffort: info.effort, lastReply: info.lastReply, now: now)
+            d = info
+        } else if !codexConfiguredModel.isEmpty || !codexConfiguredEffort.isEmpty || optimisticCodexEffort != nil {
+            var info = SessionDetails()
+            info.model = codexConfiguredModel.isEmpty ? "Codex" : codexConfiguredModel
+            info.effort = effectiveCodexEffort(sessionEffort: "", lastReply: nil, now: now)
             d = info
         }
         let l = d?.limits.active(lastReply: d?.lastReply)
         detailCache = (now, sid, d, l)
         return (d, l)
+    }
+
+    func detailsRenderState(showingQuotas: Bool, highlightedAction: DetailsChipAction? = nil) -> DetailsRenderState {
+        let now = CACurrentMediaTime()
+        let activeFeedback: (String, Bool)? = {
+            guard let fb = detailsFeedback, now < fb.until else { return nil }
+            return (fb.text, fb.isError)
+        }()
+        let agySnap: AntigravityMonitor.UserQuotaSnapshot? = activeAgent == .antigravity ? agy.currentQuota() : nil
+        let activeLabel: String = activeAgent == .antigravity ? (detailInfo().0?.model ?? "") : ""
+        return DetailsRenderState(
+            agent: activeAgent,
+            showModelQuotas: activeAgent == .antigravity && showingQuotas,
+            quotaSnapshot: agySnap,
+            activeModelLabel: activeLabel,
+            highlightedAction: highlightedAction,
+            feedback: activeFeedback
+        )
+    }
+
+    func refreshAntigravityQuotas() {
+        agy.refreshQuotaNow()
+        detailCache = nil
+    }
+
+    // MARK: Interactive Effort Cycling (Codex & Claude Code)
+
+    func cycleActiveAgentEffort() {
+        let now = CACurrentMediaTime()
+        if activeAgent == .claude {
+            let cur = detailInfo().0?.effort ?? claude.configuredEffort
+            let normalized = cur.lowercased()
+            let next: String = {
+                if let idx = Self.effortCycle.firstIndex(of: normalized) {
+                    return Self.effortCycle[(idx + 1) % Self.effortCycle.count]
+                }
+                return normalized == "low" ? "medium" : "low"
+            }()
+            detailCache = nil
+            detailsFeedback = ("EFFORT → \(next.uppercased())", now + 1.5, false)
+            showToast("Claude effort: \(next)")
+            claude.cycleEffort(currentEffort: cur) { [weak self] result in
+                guard let self else { return }
+                self.detailCache = nil
+                switch result {
+                case .success(let saved):
+                    self.detailsFeedback = ("EFFORT → \(saved.uppercased()) ✓", CACurrentMediaTime() + 1.4, false)
+                case .failure:
+                    self.detailsFeedback = ("SAVE FAILED", CACurrentMediaTime() + 2.0, true)
+                    self.showToast("Failed to save Claude effort")
+                }
+            }
+            return
+        }
+
+        if activeAgent == .codex {
+            refreshCodexConfigIfNeeded(now: now, force: true)
+            let cur = (detailInfo().0?.effort ?? codexConfiguredEffort).lowercased()
+            let next: String
+            if let idx = Self.effortCycle.firstIndex(of: cur) {
+                next = Self.effortCycle[(idx + 1) % Self.effortCycle.count]
+            } else {
+                next = cur == "low" ? "medium" : "low"
+            }
+            optimisticCodexEffort = (next, now + 8.0)
+            codexWriteSeq += 1
+            let seq = codexWriteSeq
+            detailCache = nil
+            detailsFeedback = ("EFFORT → \(next.uppercased())", now + 1.5, false)
+            showToast("Reasoning effort: \(next)")
+            writeCodexReasoningEffort(next, seq: seq)
+        }
+    }
+
+    private func effectiveCodexEffort(sessionEffort: String, lastReply: Date?, now: Double) -> String {
+        if let opt = optimisticCodexEffort, now < opt.until {
+            return opt.value
+        }
+        if let mtime = codexConfigMTime, !codexConfiguredEffort.isEmpty,
+           lastReply == nil || mtime >= lastReply! {
+            return codexConfiguredEffort
+        }
+        return sessionEffort.isEmpty ? codexConfiguredEffort : sessionEffort
+    }
+
+    private func refreshCodexConfigIfNeeded(now: Double, force: Bool = false) {
+        guard force || now - codexConfigCheck >= 1.0 else { return }
+        codexConfigCheck = now
+        let url = Self.codexHome.appendingPathComponent("config.toml")
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        guard force || mtime != codexConfigMTime else { return }
+        codexConfigMTime = mtime
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
+        var model = ""
+        var effort = ""
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("[") { break }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            guard key == "model" || key == "model_reasoning_effort" else { continue }
+            var val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if let commentIdx = val.firstIndex(of: "#") {
+                val = String(val[..<commentIdx]).trimmingCharacters(in: .whitespaces)
+            }
+            if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
+                val = String(val.dropFirst().dropLast())
+            }
+            if key == "model" { model = val }
+            else if key == "model_reasoning_effort" { effort = val }
+        }
+        codexConfiguredModel = model
+        codexConfiguredEffort = effort
+    }
+
+    private static func codexExecutablePath() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/opt/homebrew/bin/codex",
+            "/usr/local/bin/codex",
+            "\(home)/.local/bin/codex",
+            "\(home)/.npm-global/bin/codex",
+            "\(home)/.cargo/bin/codex",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private func writeCodexReasoningEffort(_ effort: String, seq: Int) {
+        codexConfigQueue.async { [weak self] in
+            let ok = Self.runCodexBatchWrite(keyPath: "model_reasoning_effort", value: effort)
+            DispatchQueue.main.async {
+                guard let self, seq == self.codexWriteSeq else { return }
+                self.optimisticCodexEffort = nil
+                self.refreshCodexConfigIfNeeded(now: CACurrentMediaTime(), force: true)
+                self.detailCache = nil
+                if ok {
+                    self.detailsFeedback = ("EFFORT → \(effort.uppercased()) ✓", CACurrentMediaTime() + 1.4, false)
+                } else {
+                    self.detailsFeedback = ("SAVE FAILED", CACurrentMediaTime() + 2.0, true)
+                    self.showToast("Failed to update Codex effort")
+                }
+            }
+        }
+    }
+
+    private static func runCodexBatchWrite(keyPath: String, value: Any) -> Bool {
+        guard let bin = codexExecutablePath() else { return false }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = ["app-server"]
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+
+        let lineLock = NSLock()
+        var buffered = Data()
+        var parsedResponses: [Int: [String: Any]] = [:]
+        let sem = DispatchSemaphore(value: 0)
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                sem.signal()
+                return
+            }
+            lineLock.lock()
+            buffered.append(chunk)
+            while let nl = buffered.firstIndex(of: 0x0A) {
+                let lineData = buffered.subdata(in: buffered.startIndex..<nl)
+                buffered.removeSubrange(buffered.startIndex...nl)
+                if !lineData.isEmpty,
+                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                   let rid = obj["id"] as? Int {
+                    parsedResponses[rid] = obj
+                    sem.signal()
+                }
+            }
+            lineLock.unlock()
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            return false
+        }
+
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            if proc.isRunning { proc.terminate() }
+            proc.waitUntilExit()
+        }
+
+        func send(_ obj: [String: Any]) -> Bool {
+            guard var data = try? JSONSerialization.data(withJSONObject: obj) else { return false }
+            data.append(0x0A)
+            do {
+                try inPipe.fileHandleForWriting.write(contentsOf: data)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        func waitResponse(id: Int, timeout: TimeInterval = 5.0) -> [String: Any]? {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                lineLock.lock()
+                let hit = parsedResponses.removeValue(forKey: id)
+                lineLock.unlock()
+                if let hit { return hit }
+                if !proc.isRunning { break }
+                _ = sem.wait(timeout: .now() + 0.2)
+            }
+            lineLock.lock()
+            let hit = parsedResponses.removeValue(forKey: id)
+            lineLock.unlock()
+            return hit
+        }
+
+        let initReq: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": [
+                "clientInfo": ["name": "touchbar-agents", "version": "1.0"],
+                "capabilities": ["experimentalApi": true],
+            ],
+        ]
+        guard send(initReq), let initRes = waitResponse(id: 1), initRes["error"] == nil else { return false }
+        guard send(["jsonrpc": "2.0", "method": "initialized"]) else { return false }
+
+        let writeReq: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "config/batchWrite",
+            "params": [
+                "edits": [[
+                    "keyPath": keyPath,
+                    "mergeStrategy": "replace",
+                    "value": value,
+                ]],
+                "reloadUserConfig": true,
+            ],
+        ]
+        guard send(writeReq), let writeRes = waitResponse(id: 2) else { return false }
+        return writeRes["error"] == nil && writeRes["result"] != nil
     }
 
     private func findRolloutPath(sessionId: String) -> String? {
@@ -568,29 +890,208 @@ final class StatusModel {
         return nil
     }
 
+    // MARK: Background Alerts (Sound Chime & Notification Banner)
+
+    private func evaluateAlerts(
+        codex: [Session],
+        antigravity: [Session],
+        claude: [Session],
+        now: Double,
+        wallNow: Double
+    ) {
+        let grouped: [(AgentKind, [Session])] = [
+            (.codex, codex),
+            (.antigravity, antigravity),
+            (.claude, claude),
+        ]
+
+        if !alertInitialized {
+            for (agent, list) in grouped {
+                for s in list {
+                    let key = "\(agent.rawValue):\(s.id)"
+                    prevSessionStates[key] = (s.state, s.since, now)
+                    if s.state == "done" || s.state == "waiting" {
+                        let epKey = "\(key):\(s.state):\(Int(s.since.rounded()))"
+                        alertedEpisodes[epKey] = now
+                    }
+                }
+            }
+            alertInitialized = true
+            return
+        }
+
+        for (agent, list) in grouped {
+            for s in list {
+                let key = "\(agent.rawValue):\(s.id)"
+                let prev = prevSessionStates[key]
+                prevSessionStates[key] = (s.state, s.since, now)
+
+                let targetMood: Mood
+                let isFreshTransition: Bool
+                if s.state == "waiting" {
+                    guard wallNow - s.updated < Self.staleWorking else { continue }
+                    targetMood = .waiting
+                    if let prev {
+                        isFreshTransition = (prev.state != "waiting")
+                    } else {
+                        isFreshTransition = (s.since >= wallLaunchTime - 1.0)
+                    }
+                } else if s.state == "done" {
+                    guard wallNow - s.since < Self.doneHold else { continue }
+                    targetMood = .done
+                    if let prev {
+                        isFreshTransition = (prev.state == "working" || prev.state == "waiting")
+                    } else {
+                        isFreshTransition = (s.since >= wallLaunchTime && s.workStart > 0)
+                    }
+                } else {
+                    continue
+                }
+
+                guard isFreshTransition else { continue }
+
+                let epKey = "\(key):\(s.state):\(Int(s.since.rounded()))"
+                guard alertedEpisodes[epKey] == nil else { continue }
+
+                let cooldownKey = "\(agent.rawValue):\(s.state)"
+                if let last = lastAlertByAgentState[cooldownKey], now - last < 3.0 {
+                    alertedEpisodes[epKey] = now
+                    continue
+                }
+
+                // Mark episode handled regardless of focus so focusing later never replays it.
+                alertedEpisodes[epKey] = now
+                guard !isAgentFrontmost(agent, sessionId: s.id) else { continue }
+
+                lastAlertByAgentState[cooldownKey] = now
+                dispatchAlert(agent: agent, mood: targetMood, session: s)
+            }
+        }
+
+        // Prune expired tracking entries so long-running sessions stay lightweight.
+        prevSessionStates = prevSessionStates.filter { now - $0.value.lastSeen < 120.0 }
+        alertedEpisodes = alertedEpisodes.filter { now - $0.value < 600.0 }
+    }
+
+    private func dispatchAlert(agent: AgentKind, mood: Mood, session: Session) {
+        if mood == .done && !alertOnDone { return }
+        if mood == .waiting && !alertOnWaiting { return }
+
+        if alertSoundEnabled {
+            let chosen = Self.resolvedSoundName(setting: alertSoundName, mood: mood)
+            playAlertSound(named: chosen)
+        }
+        if alertBannerEnabled {
+            postBanner(agent: agent, mood: mood, session: session)
+        }
+    }
+
+    static func resolvedSoundName(setting: String, mood: Mood) -> String {
+        if setting == "Auto" || setting.isEmpty {
+            return mood == .waiting ? "Tink" : "Glass"
+        }
+        return setting
+    }
+
+    func playAlertSound(named name: String) {
+        activeAlertSound?.stop()
+        if let snd = NSSound(named: NSSound.Name(name)) {
+            snd.volume = 0.45
+            snd.play()
+            activeAlertSound = snd
+        }
+    }
+
+    static var canUseUserNotifications: Bool {
+        Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    func requestNotificationPermission(completion: ((Bool) -> Void)? = nil) {
+        guard Self.canUseUserNotifications else {
+            completion?(false)
+            return
+        }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            DispatchQueue.main.async { completion?(granted) }
+        }
+    }
+
+    private func postBanner(agent: AgentKind, mood: Mood, session: Session) {
+        guard Self.canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            guard let self else { return }
+            let ok = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            guard ok else { return }
+
+            let agentName: String = switch agent {
+            case .codex: "Codex"
+            case .antigravity: "Antigravity"
+            case .claude: "Claude Code"
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "\(agentName) · \(mood == .waiting ? "Needs you" : "Done!")"
+            let proj = self.projectName(for: agent, sessionId: session.id)
+            let detailText: String
+            if mood == .waiting {
+                detailText = !session.toolDetail.isEmpty ? session.toolDetail : "Waiting for your permission"
+            } else if session.workStart > 0 && session.since > session.workStart {
+                detailText = "Finished in \(Self.duration(session.since - session.workStart))"
+            } else {
+                detailText = "Finished task"
+            }
+            content.body = proj.isEmpty ? detailText : "\(proj) — \(detailText)"
+            content.sound = nil
+            content.userInfo = ["agent": agent.rawValue, "sessionId": session.id]
+
+            let reqId = "touchbar-\(agent.rawValue)-\(session.id)-\(Int(session.since))"
+            let req = UNNotificationRequest(identifier: reqId, content: content, trigger: nil)
+            center.add(req, withCompletionHandler: nil)
+        }
+    }
+
+    private func projectName(for agent: AgentKind, sessionId: String) -> String {
+        switch agent {
+        case .antigravity:
+            return agy.conversations.first(where: { $0.id == sessionId })?.project ?? ""
+        case .claude:
+            return claude.sessions.first(where: { $0.id == sessionId })?.project ?? ""
+        case .codex:
+            if let p = rolloutDetails[sessionId]?.details.project, !p.isEmpty { return p }
+            if let cwd = candidates[sessionId]?.cwd, !cwd.isEmpty { return (cwd as NSString).lastPathComponent }
+            return ""
+        }
+    }
+
     // MARK: Jump to the session (tap)
 
     private func isActiveAgentFrontmost() -> Bool {
+        isAgentFrontmost(activeAgent, sessionId: focusSession?.id)
+    }
+
+    private func isAgentFrontmost(_ agent: AgentKind, sessionId: String? = nil) -> Bool {
         guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        if let target = focusTargetApp() {
+        if let target = focusTargetApp(for: agent, sessionId: sessionId) {
             return front.processIdentifier == target.processIdentifier || front.bundleIdentifier == target.bundleIdentifier
         }
-        switch activeAgent {
+        switch agent {
         case .antigravity: return front.bundleIdentifier == "com.google.antigravity"
         case .claude: return front.bundleIdentifier == "com.anthropic.claudefordesktop"
         case .codex: return front.bundleIdentifier == "com.openai.codex"
         }
     }
 
-    private func focusTargetApp() -> NSRunningApplication? {
-        if activeAgent == .antigravity {
+    private func focusTargetApp(for agent: AgentKind? = nil, sessionId: String? = nil) -> NSRunningApplication? {
+        let resolvedAgent = agent ?? activeAgent
+        let resolvedSid = sessionId ?? (resolvedAgent == activeAgent ? focusSession?.id : nil)
+        if resolvedAgent == .antigravity {
             return NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first
         }
-        if activeAgent == .claude {
-            return claude.focusTargetApp(for: focusSession?.id)
+        if resolvedAgent == .claude {
+            return claude.focusTargetApp(for: resolvedSid)
         }
         var target: NSRunningApplication?
-        let sid = focusSession?.id
+        let sid = resolvedSid
         if let sid {
             let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
             let lines = (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n") ?? []
@@ -626,7 +1127,11 @@ final class StatusModel {
     }
 
     func activateFocusApp() {
-        let target = focusTargetApp()
+        activateApp(for: activeAgent, sessionId: focusSession?.id)
+    }
+
+    func activateApp(for agent: AgentKind, sessionId: String? = nil) {
+        let target = focusTargetApp(for: agent, sessionId: sessionId)
         if #available(macOS 14.0, *) {
             target?.activate(options: [.activateAllWindows])
         } else {
@@ -998,9 +1503,22 @@ final class MascotView: NSView {
     var onAction: ((String) -> Void)?
     private var swallowTap = false
     private var highlightedActionId: String?
+    private var highlightedDetailsAction: DetailsChipAction?
+    var showingQuotas = false
     var detailsUntil: Double = 0
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
-    func toggleDetails() { detailsUntil = showingDetails ? 0 : CACurrentMediaTime() + 15 }
+    func toggleDetails() {
+        if showingDetails {
+            detailsUntil = 0
+            showingQuotas = false
+        } else {
+            showingQuotas = false
+            detailsUntil = CACurrentMediaTime() + 15
+            if model.activeAgent == .antigravity {
+                model.refreshAntigravityQuotas()
+            }
+        }
+    }
 
     init(model: StatusModel, compact: Bool) {
         self.model = model
@@ -1023,27 +1541,39 @@ final class MascotView: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
 
     override func touchesBegan(with event: NSEvent) {
-        if !compact && !showingDetails, let touch = event.touches(matching: .began, in: self).first {
+        if !compact, let touch = event.touches(matching: .began, in: self).first {
             let pt = touch.location(in: self)
-            let sc = model.scene()
-            highlightedActionId = Renderer.layoutButtons(for: sc, in: bounds)
-                .first(where: { $0.rect.insetBy(dx: -3, dy: -2).contains(pt) })?.action.id
-            if highlightedActionId != nil { needsDisplay = true }
+            if showingDetails {
+                if pt.x >= 50 {
+                    let (d, l) = model.detailInfo()
+                    let state = model.detailsRenderState(showingQuotas: showingQuotas)
+                    highlightedDetailsAction = DetailsRenderer.hitTargets(in: bounds, details: d, limits: l, state: state)
+                        .first(where: { $0.rect.insetBy(dx: -3, dy: -2).contains(pt) })?.action
+                    if highlightedDetailsAction != nil { needsDisplay = true }
+                }
+            } else {
+                let sc = model.scene()
+                highlightedActionId = Renderer.layoutButtons(for: sc, in: bounds)
+                    .first(where: { $0.rect.insetBy(dx: -3, dy: -2).contains(pt) })?.action.id
+                if highlightedActionId != nil { needsDisplay = true }
+            }
         }
         super.touchesBegan(with: event)
     }
 
     override func touchesEnded(with event: NSEvent) {
-        if highlightedActionId != nil {
+        if highlightedActionId != nil || highlightedDetailsAction != nil {
             highlightedActionId = nil
+            highlightedDetailsAction = nil
             needsDisplay = true
         }
         super.touchesEnded(with: event)
     }
 
     override func touchesCancelled(with event: NSEvent) {
-        if highlightedActionId != nil {
+        if highlightedActionId != nil || highlightedDetailsAction != nil {
             highlightedActionId = nil
+            highlightedDetailsAction = nil
             needsDisplay = true
         }
         super.touchesCancelled(with: event)
@@ -1053,12 +1583,35 @@ final class MascotView: NSView {
         if swallowTap { swallowTap = false; return }
         let pt = g.location(in: self)
         if !compact && showingDetails {
-            if pt.x >= 50 {
-                detailsUntil = 0
-                needsDisplay = true
-            } else {
+            guard pt.x >= 50 else {
                 onTap?()
+                return
             }
+            let (d, l) = model.detailInfo()
+            let state = model.detailsRenderState(showingQuotas: showingQuotas)
+            if let hit = DetailsRenderer.hitTargets(in: bounds, details: d, limits: l, state: state)
+                .first(where: { $0.rect.insetBy(dx: -3, dy: -2).contains(pt) }) {
+                highlightedDetailsAction = hit.action
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                    self?.highlightedDetailsAction = nil
+                    self?.needsDisplay = true
+                }
+                detailsUntil = CACurrentMediaTime() + 15
+                switch hit.action {
+                case .cycleEffort:
+                    model.cycleActiveAgentEffort()
+                case .toggleQuotas:
+                    showingQuotas.toggle()
+                    if showingQuotas { model.refreshAntigravityQuotas() }
+                case .returnDetails:
+                    showingQuotas = false
+                }
+                needsDisplay = true
+                return
+            }
+            detailsUntil = 0
+            showingQuotas = false
+            needsDisplay = true
             return
         }
         if !compact {
@@ -1089,10 +1642,13 @@ final class MascotView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if showingDetails {
+            if model.activeAgent != .antigravity && showingQuotas { showingQuotas = false }
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
             let (d, l) = model.detailInfo()
-            DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l)
+            let state = model.detailsRenderState(showingQuotas: showingQuotas, highlightedAction: highlightedDetailsAction)
+            DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l, state: state)
         } else {
+            if showingQuotas { showingQuotas = false }
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact, highlightedActionId: highlightedActionId)
         }
     }
@@ -1100,7 +1656,7 @@ final class MascotView: NSView {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     let model = StatusModel()
     let trayId = NSTouchBarItem.Identifier("com.touchbaragents.tray")
     let mainId = NSTouchBarItem.Identifier("com.touchbaragents.main")
@@ -1112,6 +1668,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     let agentMenu = NSMenu()
     let petMenu = NSMenu()
+    let alertsMenu = NSMenu()
+    let soundChoiceMenu = NSMenu()
+    let alertsMenuItem = NSMenuItem(title: "Alerts", action: nil, keyEquivalent: "")
     private var lastRenderedIconKey: String = ""
 
     var keepShowing: Bool {
@@ -1153,6 +1712,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        signal(SIGPIPE, SIG_IGN)
+        if StatusModel.canUseUserNotifications {
+            UNUserNotificationCenter.current().delegate = self
+            if model.alertBannerEnabled {
+                model.requestNotificationPermission()
+            }
+        }
         let titleFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
         Renderer.workingTitleWidth = SpinnerVerbs.all
             .map { NSAttributedString(string: $0 + "...", attributes: [.font: titleFont]).size().width }
@@ -1234,7 +1800,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     @objc func hideBar() { PrivateTouchBar.minimize(bar) }
     @objc func showDetailsBar() {
         showBar()
+        fullView.showingQuotas = false
         fullView.detailsUntil = CACurrentMediaTime() + 15
+        if model.activeAgent == .antigravity {
+            model.refreshAntigravityQuotas()
+        }
         fullView.needsDisplay = true
     }
 
@@ -1272,6 +1842,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let auto = menu.addItem(withTitle: "Pop up when status changes", action: #selector(toggleAuto(_:)), keyEquivalent: "")
         auto.target = self
         auto.state = autoShow ? .on : .off
+        menu.addItem(alertsMenuItem)
+        menu.setSubmenu(alertsMenu, for: alertsMenuItem)
+        rebuildAlertsMenu()
         menu.addItem(.separator())
 
         let agentItem = menu.addItem(withTitle: "Agent", action: nil, keyEquivalent: "")
@@ -1338,6 +1911,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
     }
 
+    private func rebuildAlertsMenu() {
+        alertsMenu.removeAllItems()
+        soundChoiceMenu.removeAllItems()
+
+        var modes: [String] = []
+        if model.alertSoundEnabled { modes.append("Sound") }
+        if model.alertBannerEnabled { modes.append("Banner") }
+        alertsMenuItem.title = modes.isEmpty ? "Alerts (Off)" : "Alerts (\(modes.joined(separator: " + ")))"
+
+        let soundItem = alertsMenu.addItem(withTitle: "Sound Chime", action: #selector(toggleAlertSound(_:)), keyEquivalent: "")
+        soundItem.target = self
+        soundItem.state = model.alertSoundEnabled ? .on : .off
+
+        let bannerItem = alertsMenu.addItem(withTitle: "Notification Banner", action: #selector(toggleAlertBanner(_:)), keyEquivalent: "")
+        bannerItem.target = self
+        bannerItem.state = model.alertBannerEnabled ? .on : .off
+
+        alertsMenu.addItem(.separator())
+
+        let doneItem = alertsMenu.addItem(withTitle: "Chime on Done! (Green)", action: #selector(toggleAlertOnDone(_:)), keyEquivalent: "")
+        doneItem.target = self
+        doneItem.state = model.alertOnDone ? .on : .off
+
+        let waitItem = alertsMenu.addItem(withTitle: "Chime on Needs you (Red)", action: #selector(toggleAlertOnWaiting(_:)), keyEquivalent: "")
+        waitItem.target = self
+        waitItem.state = model.alertOnWaiting ? .on : .off
+
+        alertsMenu.addItem(.separator())
+
+        for snd in StatusModel.availableAlertSounds {
+            let label = snd == "Auto" ? "Auto (Glass / Tink)" : snd
+            let it = soundChoiceMenu.addItem(withTitle: label, action: #selector(selectAlertSound(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = snd
+            it.state = (model.alertSoundName == snd) ? .on : .off
+        }
+        let soundPicker = alertsMenu.addItem(withTitle: "Chime Sound", action: nil, keyEquivalent: "")
+        alertsMenu.setSubmenu(soundChoiceMenu, for: soundPicker)
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
         let mascot: String = switch model.activeAgent {
@@ -1346,8 +1959,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         case .codex: PetStore.shared.activePet.name
         }
         statusLine.title = "\(mascot) · \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+        rebuildAlertsMenu()
         rebuildAgentMenu()
         rebuildPetMenu()
+    }
+
+    @objc private func toggleAlertSound(_ sender: NSMenuItem) {
+        model.alertSoundEnabled.toggle()
+        if model.alertSoundEnabled {
+            model.playAlertSound(named: StatusModel.resolvedSoundName(setting: model.alertSoundName, mood: .done))
+        }
+        rebuildAlertsMenu()
+    }
+
+    @objc private func toggleAlertBanner(_ sender: NSMenuItem) {
+        model.alertBannerEnabled.toggle()
+        if model.alertBannerEnabled {
+            model.requestNotificationPermission { [weak self] granted in
+                guard let self else { return }
+                if !granted {
+                    self.model.showToast("Allow notifications in System Settings")
+                }
+            }
+        }
+        rebuildAlertsMenu()
+    }
+
+    @objc private func toggleAlertOnDone(_ sender: NSMenuItem) {
+        model.alertOnDone.toggle()
+        rebuildAlertsMenu()
+    }
+
+    @objc private func toggleAlertOnWaiting(_ sender: NSMenuItem) {
+        model.alertOnWaiting.toggle()
+        rebuildAlertsMenu()
+    }
+
+    @objc private func selectAlertSound(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        model.alertSoundName = name
+        model.playAlertSound(named: StatusModel.resolvedSoundName(setting: name, mood: .done))
+        rebuildAlertsMenu()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        if #available(macOS 11.0, *) {
+            completionHandler([.banner, .list])
+        } else {
+            completionHandler([.alert])
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let info = response.notification.request.content.userInfo
+        if let rawAgent = info["agent"] as? String,
+           let agent = AgentKind(rawValue: rawAgent) {
+            let sid = info["sessionId"] as? String
+            model.clearAttention()
+            model.activateApp(for: agent, sessionId: sid)
+        }
+        completionHandler()
     }
 
     @objc private func selectAgent(_ sender: NSMenuItem) {
