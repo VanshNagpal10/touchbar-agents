@@ -1,8 +1,8 @@
 # TouchBar Agents
 
-Your **Codex**, **Antigravity**, and **Claude Code** companion on your MacBook Touch Bar — showing live agent activity, tool targets, line diffs, context usage, rate limits/quotas, and active projects right on the Touch Bar.
+Your **Codex**, **Antigravity**, and **Claude Code** companion on your MacBook Touch Bar — showing live agent activity, tool targets, line diffs, context usage, rate limits/quotas, active projects, one-tap reasoning effort toggles, and background alert chimes right on the Touch Bar.
 
-Built for **OpenAI Codex** (Desktop & CLI), **Google Antigravity**, and **Claude Code** — originally adapted from [Touchbar Claude](https://github.com/nokzon/touchbar-claude) and expanded into a unified multi-agent Touch Bar companion with automatic agent switching, custom pixel mascots, full-bar attention alerts, and one-tap controls.
+Built for **OpenAI Codex** (Desktop & CLI), **Google Antigravity**, and **Claude Code** — originally adapted from [Touchbar Claude](https://github.com/nokzon/touchbar-claude) and expanded into a unified multi-agent Touch Bar companion with automatic agent switching, custom pixel mascots, full-bar attention alerts, interactive Session Details controls, and macOS sound/banner notifications.
 
 ![TouchBar Agents](assets/cover.jpg)
 
@@ -45,14 +45,23 @@ TouchBar Agents tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, **Antig
   - **Green pulse (`Done!`)** — Celebrates when a background task finishes:
 
     ![Green attention pulse on done](assets/pulse-done.png)
-- **Tap & Hold:**
-  - **Tap** the pet or status area to jump straight back to the app hosting your active session (Codex Desktop, Antigravity, Terminal, iTerm2, VS Code, Cursor, etc.).
-  - **Tap & hold** the pet — or click the menu bar icon → **Show Session Details (15s)** — to view live session metrics:
-    - **Model & reasoning effort**
+- **macOS Sound Chime & Notification Banners:**
+  - Plays an optional, subtle macOS system sound chime (`Glass` on **Done!**, `Tink` on **Needs you** by default) and can optionally post macOS notification banners whenever any background agent finishes or needs approval while unfocused.
+  - Monitors **Codex**, **Antigravity**, and **Claude Code** simultaneously in the background (even while another agent is shown), deduplicates per-session episodes to prevent double-firing, and stays silent if that session's app is already frontmost.
+  - Configurable right from the menu bar → **Alerts** (**Sound Chime**, **Notification Banner**, **Chime on Done!**, **Chime on Needs you**, and **Chime Sound** picker: `Auto`, `Glass`, `Tink`, `Pop`, `Ping`, `Purr`, `Submarine`), persisted in `UserDefaults`. Clicking a notification banner jumps straight to that agent session.
+- **Tap, Hold & Interactive Session Details:**
+  - **Tap** the pet or status area to jump straight back to the app hosting your active session (Codex Desktop, Antigravity, Terminal, iTerm2, Ghostty, Warp, VS Code, Cursor, etc.).
+  - **Tap & hold** the pet — or tap **`Details`** / click menu bar icon → **Show Session Details (15s)** — to view live session metrics:
+    - **Model & reasoning effort** (interactive pill for quick-toggling effort or viewing model quotas)
     - **Context window usage** (`used / limit` + color gauge)
     - **Plan rate limits & quotas** (`5 HOURS`, `WEEK`, `MONTH` or model quota + credits with reset countdowns & gauges)
     - **Project & git branch**
-  - **Inside Session Details:** tap anywhere on the usage/details strip to close it back to the main bar, or tap the pet on the left to jump to the active agent.
+  - **Model & Reasoning Effort Quick-Toggle (`Low` / `Medium` / `High` / `XHigh`):**
+    - **Codex:** Tap the **`MODEL · <EFFORT> ↻`** pill inside Session Details to cycle `model_reasoning_effort` (`low` → `medium` → `high` → `xhigh`) in `~/.codex/config.toml` via `codex app-server` (`config/batchWrite`), showing immediate inline feedback (`EFFORT → <LEVEL> ✓`) without opening settings.
+    - **Claude Code:** Tap the **`MODEL · <EFFORT> ↻`** pill inside Session Details to cycle `effortLevel` (`low` / `medium` / `high` / `xhigh`) atomically in `~/.claude/settings.json` with synced transcript and statusline state.
+  - **Antigravity Live Multi-Model Quotas:**
+    - Tap the **`MODEL`** or **`QUOTA`** pill inside Antigravity Session Details to open an inline Touch Bar view showing live remaining quota `%`, color-coded gauges, active-model indicator (`•`), and reset timers across all models from `GetUserStatus` (e.g., `Gemini 4 Hydrogen`, `Gemini 4 Carbon`, `Gemini 4 Neon`, `Claude Opus 5.5`, `Claude Sonnet 5.5`).
+    - Tap **`‹ Back`** to return to Session Details, tap the mascot on the left (`pt.x < 50`) to jump to Antigravity, or tap elsewhere on the details strip (`pt.x >= 50`) to close back to the main bar.
 
 ![Session Details](assets/session-details.png)
 
@@ -63,7 +72,8 @@ TouchBar Agents tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, **Antig
 ### Codex
 You can choose from **all 9 built-in Codex pets** (`Codex`, `Dewey`, `Fireball`, `Hoots`, `Rocky`, `Seedy`, `Stacky`, `BSOD`, `Null Signal`) plus any custom pets in `~/.codex/pets/`.
 
-TouchBar Agents automatically syncs with the pet you select in Codex (`~/.codex/config.toml` → `selected-avatar-id`), or you can switch pets anytime from the menu bar icon → **Pet**.
+- **Config Sync & Quick-Toggle:** Automatically syncs with your active pet in `~/.codex/config.toml` (`selected-avatar-id`), and lets you cycle `model_reasoning_effort` (`low` / `medium` / `high` / `xhigh`) right from the Session Details **`MODEL`** pill via `codex app-server` (`config/batchWrite`).
+- **Desktop + CLI Tracking:** Monitors Codex Desktop (`ChatGPT.app`) SQLite + `.jsonl` rollouts alongside Codex CLI `hooks.json` events, line diffs, and `✓ Allow` / `✕ Deny` approvals.
 
 | | |
 | --- | --- |
@@ -80,7 +90,8 @@ TouchBar Agents includes first-class **Antigravity** support with automatic agen
 - **Custom Zero-G Astronaut Bot:** Antigravity gets its own custom pixel-art Zero-G Astronaut Bot on the Touch Bar and menu bar, complete with floating idle, holo-console coding, `?` beacon waiting, and confetti celebration animations.
 - **Live Usage, Quota & Tool Details:**
   - Live tool targets (`Editing Mascot.swift`, `Running ...`) and `+lines / -lines` diff counts from Antigravity transcripts
-  - **Model & Plan** (e.g. `Gemini 4 Hydrogen`, `Pro`), **Context Window** (`used / 1M`), **Model Quota % + reset countdown**, and **Prompt / Flow Credits** polled directly from Antigravity's local Language Server
+  - **Model & Plan** (e.g. `Gemini 4 Hydrogen`, `Pro`), **Context Window** (`used / 1M`), **Model Quota % + reset countdown**, and **Prompt / Flow Credits** polled directly from Antigravity's local Language Server (`GetUserStatus`, bypassing system HTTP proxies for loopback RPCs)
+  - **Inline Multi-Model Quotas View:** Tap **`MODEL`** or **`QUOTA`** inside Session Details to inspect live remaining quota `%` across all models (`Gemini 4 Hydrogen`, `Gemini 4 Carbon`, `Gemini 4 Neon`, `Claude Opus 5.5`, `Claude Sonnet 5.5`) and tap **`‹ Back`** to return
   - **`+ New`** opens the New Conversation composer in Antigravity (`antigravity://open`), **`Open <project>`** opens your active Antigravity workspace, and tapping the bot jumps straight back to Antigravity.
 
 ---
@@ -91,7 +102,7 @@ TouchBar Agents also supports **Claude Code** out of the box alongside Codex and
 
 - **Iconic Clay-Orange Pixel Mascot:** Shows the classic Claude Code pixel mascot in clay orange (`#D97757`) on both the menu bar and Touch Bar.
 - **Interactive Permission Prompts & Tool Targets:** Displays live tool targets (`Editing ...`, `Running ...`), line diff badges, and **`✓ Allow` / `✕ Deny` / `Open`** actions directly on the Touch Bar via Claude Code `PermissionRequest` hooks.
-- **Usage & Transcript Telemetry:** Shows active model & effort, context window fill, and `5 HOURS` / `WEEK` rate limits from Claude Code statusline & JSONL transcripts, plus **`+ New`** to open a fresh Claude Code session.
+- **Usage, Effort Quick-Toggle & Transcript Telemetry:** Shows active model & effort (`perTurnEffort` / statusline / `~/.claude/settings.json`), context window fill, and `5 HOURS` / `WEEK` rate limits, supports cycling `effortLevel` (`low` / `medium` / `high` / `xhigh`) right from the Session Details **`MODEL`** pill, and includes **`+ New`** to open a fresh Claude Code session.
 
 ---
 
@@ -132,8 +143,8 @@ To start TouchBar Agents automatically at login:
 ## Everyday use
 
 - **Start it:** `open "build/TouchBar Agents.app"`
-- **After editing code:** `./build.sh`, then quit from the menu bar icon and open again
-- **Switch agent, pet, or preview animations:** menu bar icon → **Agent** / **Pet** / **Preview animation**
+- **After editing code:** `./build.sh`, then quit from the menu bar icon and open again (or run `./install.sh`)
+- **Configure alerts, agent, pet, or preview animations:** menu bar icon → **Alerts** / **Agent** / **Pet** / **Preview animation**
 - **Hide / Quit:** menu bar icon → **Hide from Touch Bar** / **Quit TouchBar Agents**
 
 ---
