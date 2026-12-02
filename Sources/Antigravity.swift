@@ -251,9 +251,19 @@ final class AntigravityMonitor {
     }
 
     func createNewConversation() {
-        // `antigravity://open` triggers `deepLinkListener` -> `goToHome` (New Conversation composer)
-        // and brings the Antigravity window to the foreground.
-        if let url = URL(string: "antigravity://open"), NSWorkspace.shared.open(url) {
+        openPreset(prompt: "")
+    }
+
+    func openPreset(prompt: String) {
+        // `antigravity://open` (with optional `?prompt=`) triggers `deepLinkListener` -> `goToHome`
+        // pre-filled with the command or prompt, and brings Antigravity forward.
+        var comps = URLComponents()
+        comps.scheme = "antigravity"
+        comps.host = "open"
+        if !prompt.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "prompt", value: prompt)]
+        }
+        if let url = comps.url, NSWorkspace.shared.open(url) {
             return
         }
         focusApp()

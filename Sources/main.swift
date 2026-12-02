@@ -1474,6 +1474,43 @@ final class StatusModel {
         showToast("Focused Codex")
     }
 
+    func activePresets() -> [AgentPreset] {
+        PresetStore.shared.presets(for: activeAgent, activeSessionId: focusSession?.id)
+    }
+
+    func launchPreset(_ preset: AgentPreset) {
+        if let rawURL = preset.deepLinkURL, !rawURL.isEmpty, let url = URL(string: rawURL) {
+            if NSWorkspace.shared.open(url) {
+                showToast("Opened \(preset.title)")
+                return
+            }
+        }
+        switch activeAgent {
+        case .antigravity:
+            agy.openPreset(prompt: preset.prompt)
+        case .claude:
+            claude.openPreset(prompt: preset.prompt)
+        case .codex:
+            var comps = URLComponents()
+            comps.scheme = "codex"
+            comps.host = "threads"
+            comps.path = "/new"
+            var items: [URLQueryItem] = []
+            if !preset.prompt.isEmpty {
+                items.append(URLQueryItem(name: "prompt", value: preset.prompt))
+            }
+            if let cwd = lastProjectInfo()?.path, !cwd.isEmpty {
+                items.append(URLQueryItem(name: "path", value: cwd))
+            }
+            if !items.isEmpty { comps.queryItems = items }
+            if let url = comps.url, NSWorkspace.shared.open(url) {
+                break
+            }
+            activateFocusApp()
+        }
+        showToast("Launched \(preset.title)")
+    }
+
     func openLastProject() {
         guard let proj = lastProjectInfo() else {
             activateFocusApp()
@@ -1531,8 +1568,9 @@ final class StatusModel {
         case .idle:
             var actions = [SceneAction(id: "new_thread", title: "+ New", style: .neutral)]
             if let proj = lastProjectInfo() {
-                actions.append(SceneAction(id: "open_project", title: "Open \(proj.name)", style: .neutral, maxWidth: 118))
+                actions.append(SceneAction(id: "open_project", title: "Open \(proj.name)", style: .neutral, maxWidth: 104))
             }
+            actions.append(SceneAction(id: "toggle_presets", title: "Presets", style: .neutral))
             actions.append(SceneAction(id: "toggle_details", title: "Details", style: .neutral))
             return Scene(
                 mood: .idle,
@@ -1652,7 +1690,7 @@ enum SpinnerVerbs {
 
 // MARK: - Views
 
-final class MascotView: NSView {
+final class MascotView: NSView, NSGestureRecognizerDelegate {
     let model: StatusModel
     let compact: Bool
     var onTap: (() -> Void)?
@@ -1664,13 +1702,20 @@ final class MascotView: NSView {
     var showingModelPicker = false
     var showingQuotas = false
     var detailsUntil: Double = 0
+    var presetsUntil: Double = 0
+    private var presetsStripAgent: AgentKind?
+    private var presetsStrip: PresetsStripView?
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
+    var showingPresets: Bool { !compact && CACurrentMediaTime() < presetsUntil }
+
     func toggleDetails() {
         if showingDetails {
             detailsUntil = 0
             showingModelPicker = false
             showingQuotas = false
         } else {
+            presetsUntil = 0
+            syncPresetsVisibility()
             showingModelPicker = false
             showingQuotas = false
             detailsUntil = CACurrentMediaTime() + 15
@@ -1682,6 +1727,70 @@ final class MascotView: NSView {
         }
     }
 
+    func openPresets(duration: Double = 20) {
+        guard !compact else { return }
+        detailsUntil = 0
+        showingModelPicker = false
+        showingQuotas = false
+        presetsUntil = CACurrentMediaTime() + duration
+        syncPresetsVisibility(resetScroll: true)
+        needsDisplay = true
+    }
+
+    func togglePresets() {
+        if showingPresets {
+            presetsUntil = 0
+            syncPresetsVisibility()
+            needsDisplay = true
+        } else {
+            openPresets()
+        }
+    }
+
+    func closeOverlays() {
+        detailsUntil = 0
+        presetsUntil = 0
+        showingModelPicker = false
+        showingQuotas = false
+        syncPresetsVisibility()
+    }
+
+    private func syncPresetsVisibility(resetScroll: Bool = false) {
+        guard !compact else { return }
+        if showingPresets {
+            let strip: PresetsStripView
+            if let existing = presetsStrip {
+                strip = existing
+            } else {
+                let s = PresetsStripView(frame: NSRect(x: 54, y: 0, width: max(0, bounds.width - 54), height: bounds.height))
+                s.autoresizingMask = [.width, .height]
+                s.onBack = { [weak self] in
+                    self?.presetsUntil = 0
+                    self?.syncPresetsVisibility()
+                    self?.needsDisplay = true
+                }
+                s.onSelectPreset = { [weak self] preset in
+                    guard let self else { return }
+                    self.model.clearAttention()
+                    self.model.launchPreset(preset)
+                    self.presetsUntil = 0
+                    self.syncPresetsVisibility()
+                    self.needsDisplay = true
+                }
+                addSubview(s)
+                presetsStrip = s
+                strip = s
+            }
+            let agentChanged = (presetsStripAgent != model.activeAgent)
+            presetsStripAgent = model.activeAgent
+            strip.frame = NSRect(x: 54, y: 0, width: max(0, bounds.width - 54), height: bounds.height)
+            strip.isHidden = false
+            strip.update(presets: model.activePresets(), resetScroll: resetScroll || agentChanged)
+        } else if let strip = presetsStrip, !strip.isHidden {
+            strip.isHidden = true
+        }
+    }
+
     init(model: StatusModel, compact: Bool) {
         self.model = model
         self.compact = compact
@@ -1690,10 +1799,12 @@ final class MascotView: NSView {
         allowedTouchTypes = .direct
         let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped(_:)))
         tap.allowedTouchTypes = .direct
+        tap.delegate = self
         addGestureRecognizer(tap)
         let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
         hold.allowedTouchTypes = .direct
         hold.minimumPressDuration = 0.4
+        hold.delegate = self
         addGestureRecognizer(hold)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -1702,9 +1813,20 @@ final class MascotView: NSView {
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
 
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        if showingPresets, let touch = event.touches(matching: .began, in: self).first {
+            if touch.location(in: self).x >= 50 { return false }
+        }
+        return true
+    }
+
     override func touchesBegan(with event: NSEvent) {
         if !compact, let touch = event.touches(matching: .began, in: self).first {
             let pt = touch.location(in: self)
+            if showingPresets {
+                super.touchesBegan(with: event)
+                return
+            }
             if showingDetails {
                 if pt.x >= 50 {
                     let (d, l) = model.detailInfo()
@@ -1744,6 +1866,10 @@ final class MascotView: NSView {
     @objc private func tapped(_ g: NSClickGestureRecognizer) {
         if swallowTap { swallowTap = false; return }
         let pt = g.location(in: self)
+        if !compact && showingPresets {
+            if pt.x < 50 { onTap?() }
+            return
+        }
         if !compact && showingDetails {
             guard pt.x >= 50 else {
                 onTap?()
@@ -1815,6 +1941,12 @@ final class MascotView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
+        if presetsUntil > 0 && !showingPresets { presetsUntil = 0 }
+        syncPresetsVisibility()
+        if showingPresets {
+            Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
+            return
+        }
         if showingDetails {
             if model.activeAgent != .antigravity && showingQuotas { showingQuotas = false }
             if model.activeAgent == .antigravity && showingModelPicker { showingModelPicker = false }
@@ -1933,6 +2065,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
                 self.model.openNewCodexThread()
             case "open_project":
                 self.model.openLastProject()
+            case "toggle_presets":
+                self.fullView.togglePresets()
             case "toggle_details":
                 self.fullView.toggleDetails()
             default:
@@ -1954,7 +2088,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         setupMenuBar()
 
         model.onMoodChange = { [weak self] m in
-            guard let self, !self.steppedAside else { return }
+            guard let self else { return }
+            if m == .working || m == .waiting {
+                self.fullView.presetsUntil = 0
+            }
+            guard !self.steppedAside else { return }
             if self.keepShowing || (self.autoShow && m != .idle) { self.showBar() }
         }
         model.tick()
@@ -1980,8 +2118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     @objc func hideBar() { PrivateTouchBar.minimize(bar) }
     @objc func showDetailsBar() {
         showBar()
-        fullView.showingModelPicker = false
-        fullView.showingQuotas = false
+        fullView.closeOverlays()
         fullView.detailsUntil = CACurrentMediaTime() + 15
         if model.activeAgent == .antigravity {
             model.refreshAntigravityQuotas()
@@ -1989,6 +2126,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             model.refreshCodexModelsIfNeeded()
         }
         fullView.needsDisplay = true
+    }
+
+    @objc func showPresetsBar() {
+        showBar()
+        fullView.openPresets()
+    }
+
+    @objc func editCustomPresets() {
+        PresetStore.shared.openCustomPresetsFile()
     }
 
     @objc private func toggleKeep(_ sender: NSMenuItem) {
@@ -2017,6 +2163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         menu.addItem(.separator())
         menu.addItem(withTitle: "Show on Touch Bar", action: #selector(showBar), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Show Session Details (15s)", action: #selector(showDetailsBar), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Show Presets & Workflows (20s)", action: #selector(showPresetsBar), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Edit Custom Presets…", action: #selector(editCustomPresets), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Hide from Touch Bar", action: #selector(hideBar), keyEquivalent: "").target = self
         keepItem.action = #selector(toggleKeep(_:))
         keepItem.target = self

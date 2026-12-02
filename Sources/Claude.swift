@@ -471,9 +471,33 @@ final class ClaudeMonitor {
     }
 
     func openNewSession() {
+        openSession(prompt: nil)
+    }
+
+    func openPreset(prompt: String) {
+        openSession(prompt: prompt.isEmpty ? nil : prompt)
+    }
+
+    private func openSession(prompt: String?) {
         let target = focusTargetApp(for: nil)
+        let cwd = sessions.max(by: { $0.updated < $1.updated })?.cwd ?? ""
         if let desktop = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").first,
            target?.bundleIdentifier == desktop.bundleIdentifier {
+            var comps = URLComponents()
+            comps.scheme = "claude"
+            comps.host = "code"
+            comps.path = "/new"
+            var items: [URLQueryItem] = []
+            if let prompt, !prompt.isEmpty {
+                items.append(URLQueryItem(name: "prompt", value: prompt))
+            }
+            if !cwd.isEmpty {
+                items.append(URLQueryItem(name: "folder", value: cwd))
+            }
+            if !items.isEmpty { comps.queryItems = items }
+            if let url = comps.url, NSWorkspace.shared.open(url) {
+                return
+            }
             if #available(macOS 14.0, *) {
                 desktop.activate(options: [.activateAllWindows])
             } else {
@@ -482,13 +506,18 @@ final class ClaudeMonitor {
             return
         }
         // Launch `claude` in Terminal (cd'd to the latest Claude project if available)
-        let cwd = sessions.max(by: { $0.updated < $1.updated })?.cwd ?? ""
-        let escapedCwd = cwd.replacingOccurrences(of: "'", with: "'\\''")
-        let cmd = cwd.isEmpty ? "claude" : "cd '\(escapedCwd)' && claude"
+        let shellSingleQuote: (String) -> String = { s in
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let claudeInvocation: String = {
+            guard let prompt, !prompt.isEmpty else { return "claude" }
+            return "claude " + shellSingleQuote(prompt)
+        }()
+        let cmd = cwd.isEmpty ? claudeInvocation : "cd \(shellSingleQuote(cwd)) && \(claudeInvocation)"
         let script = """
         tell application "Terminal"
             activate
-            do script "\(cmd.replacingOccurrences(of: "\"", with: "\\\""))"
+            do script "\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))"
         end tell
         """
         if let appleScript = NSAppleScript(source: script) {
