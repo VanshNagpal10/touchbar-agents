@@ -78,6 +78,7 @@ final class StatusModel {
     private(set) var mood: Mood = .idle
     private(set) var activeAgent: AgentKind = .codex
     private(set) var animStart = CACurrentMediaTime()
+    private(set) var needsAttention = false
     private(set) var sessions: [Session] = []
     private var codexSessions: [Session] = []
     private let agy = AntigravityMonitor()
@@ -202,6 +203,13 @@ final class StatusModel {
             if now < p.until { m = p.mood } else { preview = nil }
         }
         setMood(m)
+        if needsAttention && isActiveAgentFrontmost() {
+            needsAttention = false
+        }
+    }
+
+    func clearAttention() {
+        needsAttention = false
     }
 
     func startPreview(_ m: Mood) {
@@ -215,6 +223,11 @@ final class StatusModel {
         guard m != mood else { return }
         mood = m
         animStart = CACurrentMediaTime()
+        if m == .waiting || m == .done {
+            needsAttention = !isActiveAgentFrontmost()
+        } else {
+            needsAttention = false
+        }
         onMoodChange?(m)
     }
 
@@ -499,10 +512,18 @@ final class StatusModel {
 
     // MARK: Jump to the session (tap)
 
-    func activateFocusApp() {
+    private func isActiveAgentFrontmost() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        if let target = focusTargetApp() {
+            return front.processIdentifier == target.processIdentifier || front.bundleIdentifier == target.bundleIdentifier
+        }
+        let expected = activeAgent == .antigravity ? "com.google.antigravity" : "com.openai.codex"
+        return front.bundleIdentifier == expected
+    }
+
+    private func focusTargetApp() -> NSRunningApplication? {
         if activeAgent == .antigravity {
-            agy.focusApp()
-            return
+            return NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first
         }
         var target: NSRunningApplication?
         let sid = focusSession?.id
@@ -537,9 +558,11 @@ final class StatusModel {
             }
         }
 
-        if target == nil {
-            target = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first
-        }
+        return target ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first
+    }
+
+    func activateFocusApp() {
+        let target = focusTargetApp()
         if #available(macOS 14.0, *) {
             target?.activate(options: [.activateAllWindows])
         } else {
@@ -795,7 +818,7 @@ final class StatusModel {
                 SceneAction(id: "deny", title: "✕ Deny", style: .deny),
                 SceneAction(id: "open", title: "Open", style: .neutral),
             ]
-            return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub, agent: activeAgent, actions: actions)
+            return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub, agent: activeAgent, actions: actions, attentionPulse: needsAttention)
 
         case .working:
             let dots = String(repeating: ".", count: Int(t * 2.5) % 4)
@@ -829,7 +852,7 @@ final class StatusModel {
                 addLines = s.diffAdded
                 remLines = s.diffRemoved
             }
-            return Scene(mood: .done, t: t, title: "Done!", subtitle: sub, agent: activeAgent, diffAdded: addLines, diffRemoved: remLines)
+            return Scene(mood: .done, t: t, title: "Done!", subtitle: sub, agent: activeAgent, diffAdded: addLines, diffRemoved: remLines, attentionPulse: needsAttention)
         }
     }
 
@@ -1052,12 +1075,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         fullView.widthAnchor.constraint(equalToConstant: MascotView.fullWidth).isActive = true
         trayView = MascotView(model: model, compact: true)
         trayView.widthAnchor.constraint(equalToConstant: 46).isActive = true
-        trayView.onTap = { [weak self] in self?.showBar() }
-        trayView.onLongPress = { [weak self] in self?.showDetailsBar() }
-        fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
-        fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
+        trayView.onTap = { [weak self] in
+            self?.model.clearAttention()
+            self?.showBar()
+        }
+        trayView.onLongPress = { [weak self] in
+            self?.model.clearAttention()
+            self?.showDetailsBar()
+        }
+        fullView.onTap = { [weak self] in
+            self?.model.clearAttention()
+            self?.model.activateFocusApp()
+        }
+        fullView.onLongPress = { [weak self] in
+            self?.model.clearAttention()
+            self?.fullView.toggleDetails()
+        }
         fullView.onAction = { [weak self] id in
             guard let self else { return }
+            self.model.clearAttention()
             switch id {
             case "allow", "deny", "open":
                 self.model.respondToApproval(id)

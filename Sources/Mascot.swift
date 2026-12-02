@@ -21,6 +21,7 @@ struct Scene {
     var diffAdded: Int = 0
     var diffRemoved: Int = 0
     var actions: [SceneAction] = []
+    var attentionPulse: Bool = false
 }
 
 // MARK: - Helpers
@@ -127,6 +128,11 @@ enum Renderer {
         c.saveGState()
         c.clip(to: bounds)
 
+        if scene.attentionPulse && bounds.width >= 36 {
+            let color: CGColor = scene.mood == .waiting ? rgb(0xEF4444) : rgb(0x22C55E)
+            drawAttentionPulse(c, bounds: bounds, t: scene.t, color: color, compact: compact)
+        }
+
         if !compact {
             var textMaxX = bounds.maxX - 6
             let buttons = layoutButtons(for: scene, in: bounds)
@@ -138,7 +144,7 @@ enum Renderer {
             }
             drawText(scene, x: bounds.minX + 86, maxX: textMaxX, bounds: bounds)
             if !buttons.isEmpty {
-                drawActionButtons(c, buttons: buttons, highlightedId: highlightedActionId)
+                drawActionButtons(c, buttons: buttons, highlightedId: highlightedActionId, pulsing: scene.attentionPulse)
             }
         }
 
@@ -146,14 +152,27 @@ enum Renderer {
         c.restoreGState()
     }
 
+    private static func drawAttentionPulse(_ c: CGContext, bounds: CGRect, t: Double, color: CGColor, compact: Bool) {
+        let wave = 0.5 - 0.5 * cos(t * 3.8) // smooth ~1.65s full-bar flash/pulse
+        let radius: CGFloat = compact ? 6 : 8
+        let path = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        c.saveGState()
+        if let bg = color.copy(alpha: CGFloat(0.16 + 0.36 * wave)) {
+            c.addPath(path)
+            c.setFillColor(bg)
+            c.fillPath()
+        }
+        c.restoreGState()
+    }
+
     /// Computes right-aligned button rects so rendering and touch hit-testing share one layout.
     static func layoutButtons(for scene: Scene, in bounds: CGRect) -> [(action: SceneAction, rect: CGRect)] {
         guard !scene.actions.isEmpty else { return [] }
         let isWaiting = scene.mood == .waiting
-        let btnHeight: CGFloat = isWaiting ? 28 : 27
+        let btnHeight: CGFloat = isWaiting ? 26 : 26
         let y = bounds.midY - btnHeight / 2
         let spacing: CGFloat = 6
-        var rightEdge = bounds.maxX - 4
+        var rightEdge = bounds.maxX - 6
         var result: [(action: SceneAction, rect: CGRect)] = []
 
         for action in scene.actions.reversed() {
@@ -178,7 +197,8 @@ enum Renderer {
     private static func drawActionButtons(
         _ c: CGContext,
         buttons: [(action: SceneAction, rect: CGRect)],
-        highlightedId: String?
+        highlightedId: String?,
+        pulsing: Bool = false
     ) {
         for (action, rect) in buttons {
             let pressed = (highlightedId == action.id)
@@ -187,18 +207,25 @@ enum Renderer {
             switch action.style {
             case .approve:
                 fill = pressed ? rgb(0x1D7D43) : rgb(0x269C54)
-                stroke = CGColor(srgbRed: 0.45, green: 0.92, blue: 0.58, alpha: 0.35)
+                stroke = CGColor(srgbRed: 0.45, green: 0.92, blue: 0.58, alpha: 0.40)
             case .deny:
                 fill = pressed ? rgb(0xA2312C) : rgb(0xC93E38)
-                stroke = CGColor(srgbRed: 1.0, green: 0.55, blue: 0.52, alpha: 0.30)
+                stroke = pulsing ? CGColor(gray: 0, alpha: 0.55) : CGColor(srgbRed: 1.0, green: 0.55, blue: 0.52, alpha: 0.30)
             case .neutral:
                 fill = pressed ? rgb(0x3A3D47) : rgb(0x262830)
-                stroke = CGColor(gray: 1, alpha: 0.14)
+                stroke = CGColor(gray: 1, alpha: 0.16)
             }
 
             let radius: CGFloat = action.style == .neutral ? 6 : 7
             let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
             c.saveGState()
+            if pulsing {
+                // Dark separation halo keeps red/green buttons crisp over a flashing red/green bar.
+                c.addPath(CGPath(roundedRect: rect.insetBy(dx: -1, dy: -1), cornerWidth: radius + 1, cornerHeight: radius + 1, transform: nil))
+                c.setStrokeColor(CGColor(gray: 0, alpha: 0.6))
+                c.setLineWidth(1.5)
+                c.strokePath()
+            }
             c.addPath(path)
             c.setFillColor(fill)
             c.fillPath()
