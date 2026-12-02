@@ -2,7 +2,7 @@ import Cocoa
 import QuartzCore
 
 enum Mood: String { case idle, working, waiting, done }
-enum AgentKind: String { case codex, antigravity }
+enum AgentKind: String { case codex, antigravity, claude }
 
 struct SceneAction {
     enum Style { case neutral, approve, deny }
@@ -305,6 +305,16 @@ enum Renderer {
 
     private static let agyAccent = rgb(0x8B7CFF)
     private static let agyCyan = rgb(0x4EE6FF)
+    private static let claudeAccent = rgb(0xD97757)
+    private static let claudeEye = rgb(0x2A1B16)
+
+    private static func accentColor(for agent: AgentKind, pet: PetInfo) -> CGColor {
+        switch agent {
+        case .codex: return pet.accentColor
+        case .antigravity: return agyAccent
+        case .claude: return claudeAccent
+        }
+    }
 
     private static func drawStage(
         _ c: CGContext,
@@ -318,7 +328,7 @@ enum Renderer {
         let stageLeft: CGFloat = compact ? bounds.minX + 1 : bounds.minX + 8
         let petW: CGFloat = compact ? min(compactPetSize.width, bounds.width - 2) : fullPetSize.width
         let petH: CGFloat = compact ? min(compactPetSize.height, bounds.height) : min(fullPetSize.height, bounds.height)
-        let accent = scene.agent == .antigravity ? agyAccent : pet.accentColor
+        let accent = accentColor(for: scene.agent, pet: pet)
 
         switch scene.mood {
         case .idle:
@@ -384,6 +394,10 @@ enum Renderer {
             drawAgyBot(c, box: targetBox, anim: anim, mood: mood, t: time)
             return
         }
+        if agent == .claude {
+            drawClaudeBot(c, box: targetBox, anim: anim, mood: mood, t: time)
+            return
+        }
         guard let sheet, let cgFrame = sheet.frame(for: anim, at: time) else {
             drawFallbackBot(c, box: targetBox, accent: pet.accentColor, mood: mood, t: time)
             return
@@ -406,6 +420,72 @@ enum Renderer {
         c.translateBy(x: 0, y: drawY + drawH)
         c.scaleBy(x: 1, y: -1)
         c.draw(cgFrame, in: CGRect(x: drawX, y: 0, width: drawW, height: drawH))
+        c.restoreGState()
+    }
+
+    /// Clay pixel-art mascot for Claude Code.
+    private static func drawClaudeBot(_ c: CGContext, box: CGRect, anim: PetAnim, mood: Mood, t: Double) {
+        let px = min(box.width / 13.0, box.height / 11.0)
+        let breathe: CGFloat = mood == .idle ? CGFloat(sin(t * 2.3) * 0.25) : 0
+        let bounce: CGFloat = mood == .done ? CGFloat(-abs(sin(t * 7.2)) * 3.0)
+            : (mood == .working ? CGFloat(sin(t * 14.0) * 0.5) : 0)
+        let w = px * 11
+        let h = px * 9.5
+        let ox = box.midX - w / 2
+        let oy = box.maxY - h - px * 0.5 + bounce
+
+        func fillPx(_ gx: CGFloat, _ gy: CGFloat, _ gw: CGFloat, _ gh: CGFloat, _ color: CGColor) {
+            c.setFillColor(color)
+            c.fill(CGRect(x: ox + gx * px, y: oy + gy * px, width: gw * px, height: gh * px))
+        }
+
+        c.saveGState()
+
+        // Body
+        fillPx(1, 0.5 - breathe, 9, 6.2 + breathe, claudeAccent)
+
+        // Four little legs
+        for lx in [1.0, 3.0, 6.8, 8.8] as [CGFloat] {
+            let walkLift: CGFloat = (anim == .runningLeft || anim == .runningRight)
+                ? CGFloat(max(0, sin(t * 16 + Double(lx))) * 0.8) : 0
+            fillPx(lx, 6.7, 1.2, 2.6 - walkLift, claudeAccent)
+        }
+
+        // Side arms
+        if anim == .waving || mood == .waiting {
+            let waveY: CGFloat = anim == .waving ? CGFloat(sin(t * 14) * 0.7) : -0.6
+            fillPx(-0.8, 2.8, 1.8, 2.0, claudeAccent)
+            fillPx(10.0, 1.2 + waveY, 2.0, 2.2, claudeAccent)
+        } else if mood == .working {
+            let tap = CGFloat(sin(t * 18) * 0.6)
+            fillPx(-0.8, 2.8 + tap, 1.8, 2.0, claudeAccent)
+            fillPx(10.0, 2.8 - tap, 1.8, 2.0, claudeAccent)
+        } else {
+            fillPx(-0.6, 2.8, 1.6, 2.0, claudeAccent)
+            fillPx(10.0, 2.8, 1.6, 2.0, claudeAccent)
+        }
+
+        // Eyes
+        let blink = mood == .idle && fmod(t, 3.7) > 3.54
+        if blink {
+            fillPx(2.4, 2.7, 1.2, 0.4, claudeEye)
+            fillPx(7.4, 2.7, 1.2, 0.4, claudeEye)
+        } else if mood == .done {
+            // Happy ^ ^ pixel eyes
+            fillPx(2.3, 2.0, 1.5, 0.6, claudeEye)
+            fillPx(2.0, 2.6, 0.6, 0.6, claudeEye)
+            fillPx(3.5, 2.6, 0.6, 0.6, claudeEye)
+            fillPx(7.2, 2.0, 1.5, 0.6, claudeEye)
+            fillPx(6.9, 2.6, 0.6, 0.6, claudeEye)
+            fillPx(8.4, 2.6, 0.6, 0.6, claudeEye)
+        } else if mood == .working {
+            fillPx(2.4, 2.4, 1.2, 0.8, claudeEye)
+            fillPx(7.4, 2.4, 1.2, 0.8, claudeEye)
+        } else {
+            fillPx(2.4, 2.0, 1.2, 1.3, claudeEye)
+            fillPx(7.4, 2.0, 1.2, 1.3, claudeEye)
+        }
+
         c.restoreGState()
     }
 
