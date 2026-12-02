@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds build/Touchbar Codex.app
+# Builds build/TouchBar Agents.app
 set -e
 cd "$(dirname "$0")"
-APP="build/Touchbar Codex.app"
-rm -rf "$APP"
+APP="build/TouchBar Agents.app"
+rm -rf "$APP" "build/Touchbar Codex.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/pets"
 
 # Extract official Codex pet spritesheets from the installed Codex/ChatGPT app if present.
@@ -35,15 +35,15 @@ PY
   fi
 done
 
-swiftc -O -module-cache-path /tmp/touchbar-codex-module-cache -o "$APP/Contents/MacOS/TouchbarCodex" Sources/*.swift -framework Cocoa -framework QuartzCore -framework ImageIO -lsqlite3
+swiftc -O -module-cache-path /tmp/touchbar-agents-module-cache -o "$APP/Contents/MacOS/TouchBarAgents" Sources/*.swift -framework Cocoa -framework QuartzCore -framework ImageIO -lsqlite3
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>Touchbar Codex</string>
-  <key>CFBundleDisplayName</key><string>Touchbar Codex</string>
-  <key>CFBundleIdentifier</key><string>com.touchbarcodex.app</string>
-  <key>CFBundleExecutable</key><string>TouchbarCodex</string>
+  <key>CFBundleName</key><string>TouchBar Agents</string>
+  <key>CFBundleDisplayName</key><string>TouchBar Agents</string>
+  <key>CFBundleIdentifier</key><string>com.touchbaragents.app</string>
+  <key>CFBundleExecutable</key><string>TouchBarAgents</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>LSUIElement</key><true/>

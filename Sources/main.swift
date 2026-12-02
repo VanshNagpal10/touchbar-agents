@@ -1102,8 +1102,8 @@ final class MascotView: NSView {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate {
     let model = StatusModel()
-    let trayId = NSTouchBarItem.Identifier("com.touchbarcodex.tray")
-    let mainId = NSTouchBarItem.Identifier("com.touchbarcodex.main")
+    let trayId = NSTouchBarItem.Identifier("com.touchbaragents.tray")
+    let mainId = NSTouchBarItem.Identifier("com.touchbaragents.main")
     var bar: NSTouchBar!
     var trayView: MascotView!
     var fullView: MascotView!
@@ -1291,7 +1291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Touchbar Codex", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit TouchBar Agents", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
 

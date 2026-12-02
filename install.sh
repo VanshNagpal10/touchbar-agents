@@ -1,14 +1,15 @@
 #!/bin/sh
-# Builds Touchbar Codex, installs & trusts the Codex hooks, and (optionally) starts it at login.
+# Builds TouchBar Agents, installs & trusts Codex + Claude Code hooks, and (optionally) starts it at login.
 #   ./install.sh            build + hooks + launch
-#   ./install.sh --login    also start Touchbar Codex automatically when you log in
+#   ./install.sh --login    also start TouchBar Agents automatically when you log in
 #   ./install.sh --uninstall
 set -e
 cd "$(dirname "$0")"
 HOOK_DIR="$HOME/.codex/codexbar"
 HOOKS_JSON="$HOME/.codex/hooks.json"
 CONFIG_TOML="$HOME/.codex/config.toml"
-AGENT="$HOME/Library/LaunchAgents/com.touchbarcodex.app.plist"
+AGENT="$HOME/Library/LaunchAgents/com.touchbaragents.app.plist"
+LEGACY_AGENT="$HOME/Library/LaunchAgents/com.touchbarcodex.app.plist"
 
 codex_bin() {
   for cand in \
@@ -40,9 +41,12 @@ json.dump(s, open(p, "w"), indent=2)
 PY
   fi
   launchctl unload "$AGENT" 2>/dev/null || true
-  rm -f "$AGENT"; pkill -x TouchbarCodex || true
+  launchctl unload "$LEGACY_AGENT" 2>/dev/null || true
+  rm -f "$AGENT" "$LEGACY_AGENT"
+  pkill -x TouchBarAgents 2>/dev/null || true
+  pkill -x TouchbarCodex 2>/dev/null || true
   rm -rf "$HOOK_DIR"
-  echo "Touchbar Codex removed."
+  echo "TouchBar Agents removed."
   exit 0
 fi
 
@@ -104,7 +108,7 @@ def wait_id(rid):
         if obj.get("id") == rid:
             return obj
 
-send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "touchbar-codex-installer", "version": "1.0"}, "capabilities": {"experimentalApi": True}}})
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "touchbar-agents-installer", "version": "1.0"}, "capabilities": {"experimentalApi": True}}})
 wait_id(1)
 send({"jsonrpc": "2.0", "method": "initialized"})
 send({"jsonrpc": "2.0", "id": 2, "method": "hooks/list", "params": {}})
@@ -125,9 +129,9 @@ for grp in groups:
 if edits:
     send({"jsonrpc": "2.0", "id": 3, "method": "config/batchWrite", "params": {"edits": edits}})
     wait_id(3)
-    print(f"Trusted {len(edits)} Touchbar Codex hooks in config.toml")
+    print(f"Trusted {len(edits)} TouchBar Agents Codex hooks in config.toml")
 else:
-    print("All Touchbar Codex hooks already trusted.")
+    print("All TouchBar Agents Codex hooks already trusted.")
 p.terminate()
 PY
 fi
@@ -170,23 +174,27 @@ print("Claude Code hooks updated in", p)
 PY
 fi
 
+launchctl unload "$LEGACY_AGENT" 2>/dev/null || true
+rm -f "$LEGACY_AGENT"
+
 if [ "$1" = "--login" ]; then
   mkdir -p "$HOME/Library/LaunchAgents"
   cat > "$AGENT" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.touchbarcodex.app</string>
-  <key>ProgramArguments</key><array><string>$(pwd)/build/Touchbar Codex.app/Contents/MacOS/TouchbarCodex</string></array>
+  <key>Label</key><string>com.touchbaragents.app</string>
+  <key>ProgramArguments</key><array><string>$(pwd)/build/TouchBar Agents.app/Contents/MacOS/TouchBarAgents</string></array>
   <key>RunAtLoad</key><true/>
 </dict></plist>
 PLIST
   launchctl unload "$AGENT" 2>/dev/null || true
   launchctl load "$AGENT"
-  echo "Touchbar Codex will start at login."
+  echo "TouchBar Agents will start at login."
 fi
 
 pkill -x TouchbarCodex 2>/dev/null || true
+pkill -x TouchBarAgents 2>/dev/null || true
 sleep 0.5
-open "build/Touchbar Codex.app"
-echo "Touchbar Codex is running. Look at your Touch Bar."
+open "build/TouchBar Agents.app"
+echo "TouchBar Agents is running. Look at your Touch Bar."
