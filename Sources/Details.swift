@@ -552,64 +552,350 @@ func compactTokens(_ n: Int) -> String {
     return "\(n)"
 }
 
+enum DetailsChipAction: String {
+    case cycleEffort
+    case toggleQuotas
+    case returnDetails
+}
+
+struct DetailsChipHit {
+    let action: DetailsChipAction
+    let rect: CGRect
+}
+
+struct DetailsRenderState {
+    var agent: AgentKind = .codex
+    var showModelQuotas: Bool = false
+    var quotaSnapshot: AntigravityMonitor.UserQuotaSnapshot? = nil
+    var activeModelLabel: String = ""
+    var highlightedAction: DetailsChipAction? = nil
+    var feedback: (text: String, isError: Bool)? = nil
+}
+
 enum DetailsRenderer {
     private static let labelFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
 
-    static func draw(_ c: CGContext, bounds: CGRect, details d: SessionDetails?, limits l: Limits?) {
-        var x = bounds.minX + 54
-        guard let d, (!d.model.isEmpty || d.contextTokens > 0 || !d.project.isEmpty || l?.primary != nil) else {
-            text("No details for this session yet", NSFont.systemFont(ofSize: 12), .init(white: 1, alpha: 0.6),
-                 at: NSPoint(x: x, y: bounds.midY - 8))
+    private struct ChipSpec {
+        var label: String
+        var value: String
+        var gaugePct: Double? = nil
+        var remainingGauge: Bool = false
+        var gaugeWidth: CGFloat = 32
+        var joined: Bool = false
+        var maxWidth: CGFloat = .greatestFiniteMagnitude
+        var action: DetailsChipAction? = nil
+        var accentTint: CGColor? = nil
+        var labelColor: NSColor = NSColor(white: 1, alpha: 0.45)
+        var valueColor: NSColor = .white
+    }
+
+    private struct LaidOutChip {
+        let spec: ChipSpec
+        let rect: CGRect
+        let contentX: CGFloat
+        let contentWidth: CGFloat
+        let drawSeparatorAtX: CGFloat?
+    }
+
+    static func hitTargets(
+        in bounds: CGRect,
+        details d: SessionDetails?,
+        limits l: Limits?,
+        state: DetailsRenderState = DetailsRenderState()
+    ) -> [DetailsChipHit] {
+        layout(bounds: bounds, details: d, limits: l, state: state).compactMap { item in
+            guard let action = item.spec.action else { return nil }
+            return DetailsChipHit(action: action, rect: item.rect)
+        }
+    }
+
+    static func draw(
+        _ c: CGContext,
+        bounds: CGRect,
+        details d: SessionDetails?,
+        limits l: Limits?,
+        state: DetailsRenderState = DetailsRenderState()
+    ) {
+        if state.agent == .antigravity && state.showModelQuotas {
+            let items = layout(bounds: bounds, details: d, limits: l, state: state)
+            drawItems(c, bounds: bounds, items: items, state: state)
+            if items.count <= 1 {
+                let emptyX = (items.last?.rect.maxX ?? bounds.minX + 54) + 14
+                text("No model quotas available yet", NSFont.systemFont(ofSize: 11.5), NSColor(white: 1, alpha: 0.55),
+                     at: NSPoint(x: emptyX, y: bounds.midY - 7.5), maxWidth: max(0, bounds.maxX - 6 - emptyX))
+            }
             return
         }
-        var first = true
-        func chip(
-            _ label: String,
-            _ value: String,
-            gauge pct: Double? = nil,
-            gaugeWidth: CGFloat = 32,
-            joined: Bool = false,
-            maxWidth: CGFloat = .greatestFiniteMagnitude
-        ) {
-            let room = min(maxWidth, bounds.maxX - 4 - x - (first ? 0 : joined ? 14 : 17))
-            guard room > (pct == nil ? 24 : gaugeWidth + 6 + width(value, valueFont)) else { return }
-            if joined && !first {
-                x += 14
-            } else if !first {
-                c.setFillColor(CGColor(gray: 1, alpha: 0.15))
-                c.fill(CGRect(x: x + 8, y: bounds.minY + 5, width: 1, height: bounds.height - 10))
-                x += 17
-            }
-            first = false
-            let vx = x + (pct == nil ? 0 : gaugeWidth + 6)
-            text(label, labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1), maxWidth: room)
-            if let pct { gauge(c, x: x, y: bounds.minY + 18, pct: pct, width: gaugeWidth) }
-            text(value, valueFont, .white, at: NSPoint(x: vx, y: bounds.minY + 13), maxWidth: room - (vx - x))
-            x += min(room, ceil(max(width(label, labelFont), vx - x + width(value, valueFont))))
+
+        let hasDetails = d != nil && (!d!.model.isEmpty || d!.contextTokens > 0 || !d!.project.isEmpty || l?.primary != nil)
+        guard hasDetails else {
+            text("No details for this session yet", NSFont.systemFont(ofSize: 12), .init(white: 1, alpha: 0.6),
+                 at: NSPoint(x: bounds.minX + 54, y: bounds.midY - 8))
+            return
         }
 
-        if !d.model.isEmpty {
-            chip(d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", d.modelName, maxWidth: 124)
+        let items = layout(bounds: bounds, details: d, limits: l, state: state)
+        drawItems(c, bounds: bounds, items: items, state: state)
+    }
+
+    private static func buildSpecs(
+        details d: SessionDetails?,
+        limits l: Limits?,
+        state: DetailsRenderState
+    ) -> [ChipSpec] {
+        if state.agent == .antigravity && state.showModelQuotas {
+            var specs: [ChipSpec] = [
+                ChipSpec(
+                    label: "QUOTA LEFT",
+                    value: "‹ Back",
+                    action: .returnDetails,
+                    accentTint: CGColor(srgbRed: 0.545, green: 0.486, blue: 1.0, alpha: 1),
+                    labelColor: NSColor(srgbRed: 0.306, green: 0.902, blue: 1.0, alpha: 0.9),
+                    valueColor: .white
+                )
+            ]
+            guard let snap = state.quotaSnapshot, !snap.orderedModels.isEmpty else { return specs }
+            let now = Date().timeIntervalSince1970
+            let models = snap.orderedModels
+            let activeBase = AntigravityMonitor.baseModelLabel(state.activeModelLabel).lowercased()
+
+            for m in models {
+                let isActive = !activeBase.isEmpty && (m.label.lowercased() == activeBase || m.id == activeBase)
+                let shortName = compactQuotaModelName(m.label, totalCount: models.count)
+                let resetSuffix = (m.isAvailable && m.resetTime > now && (models.count <= 3 || isActive))
+                    ? " ↻\(resetIn(m.resetTime))"
+                    : ""
+                let labelStr = (isActive ? "• " : "") + shortName + resetSuffix
+                let labelCol: NSColor = isActive
+                    ? NSColor(srgbRed: 0.306, green: 0.902, blue: 1.0, alpha: 0.95)
+                    : NSColor(white: 1, alpha: m.isAvailable ? 0.52 : 0.32)
+
+                if m.isAvailable {
+                    let remPct = max(0, min(100, m.remainingFraction * 100.0))
+                    let valStr = "\(Int(remPct.rounded()))%"
+                    let gw: CGFloat = models.count >= 5 ? 22 : 28
+                    specs.append(ChipSpec(
+                        label: labelStr,
+                        value: valStr,
+                        gaugePct: remPct / 100.0,
+                        remainingGauge: true,
+                        gaugeWidth: gw,
+                        maxWidth: isActive ? 136 : (models.count >= 5 ? 108 : 132),
+                        labelColor: labelCol,
+                        valueColor: remPct < 15 ? NSColor(srgbRed: 0.96, green: 0.46, blue: 0.42, alpha: 1) : .white
+                    ))
+                } else {
+                    let badge = compactDisabledTag(m.tagTitle)
+                    specs.append(ChipSpec(
+                        label: labelStr,
+                        value: badge,
+                        maxWidth: 84,
+                        labelColor: labelCol,
+                        valueColor: NSColor(white: 1, alpha: 0.42)
+                    ))
+                }
+            }
+            return specs
         }
+
+        guard let d else { return [] }
+        var specs: [ChipSpec] = []
+
+        if !d.model.isEmpty || state.agent == .codex || state.agent == .claude {
+            let modelValue = d.model.isEmpty ? (state.agent == .claude ? "Claude" : "Codex") : d.modelName
+            if state.agent == .antigravity {
+                let lbl = d.effort.isEmpty ? "MODEL ▾" : "MODEL · \(d.effort.uppercased()) ▾"
+                specs.append(ChipSpec(
+                    label: lbl,
+                    value: modelValue,
+                    maxWidth: 132,
+                    action: .toggleQuotas,
+                    labelColor: NSColor(white: 1, alpha: 0.62)
+                ))
+            } else {
+                let lbl: String
+                let lblColor: NSColor
+                let tint: CGColor?
+                if let fb = state.feedback {
+                    lbl = fb.text
+                    lblColor = fb.isError
+                        ? NSColor(srgbRed: 0.96, green: 0.46, blue: 0.42, alpha: 1)
+                        : NSColor(srgbRed: 0.45, green: 0.90, blue: 0.56, alpha: 1)
+                    tint = fb.isError
+                        ? CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
+                        : CGColor(srgbRed: 0.30, green: 0.82, blue: 0.48, alpha: 1)
+                } else {
+                    lbl = d.effort.isEmpty ? "MODEL ↻" : "MODEL · \(d.effort.uppercased()) ↻"
+                    lblColor = NSColor(white: 1, alpha: 0.62)
+                    tint = nil
+                }
+                specs.append(ChipSpec(
+                    label: lbl,
+                    value: modelValue,
+                    maxWidth: 138,
+                    action: .cycleEffort,
+                    accentTint: tint,
+                    labelColor: lblColor
+                ))
+            }
+        }
+
         if d.contextTokens > 0 {
             if let limit = l?.contextLimit ?? ModelCatalog.shared.contextWindow(for: d.model) {
-                chip("CONTEXT", "\(compactTokens(d.contextTokens))/\(compactTokens(limit))",
-                     gauge: Double(d.contextTokens) / Double(limit))
+                specs.append(ChipSpec(
+                    label: "CONTEXT",
+                    value: "\(compactTokens(d.contextTokens))/\(compactTokens(limit))",
+                    gaugePct: Double(d.contextTokens) / Double(limit)
+                ))
             } else {
-                chip("CONTEXT", compactTokens(d.contextTokens))
+                specs.append(ChipSpec(label: "CONTEXT", value: compactTokens(d.contextTokens)))
             }
         }
 
-        func limit(_ w: RateWindow, joined: Bool) {
-            let label = w.hideReset ? w.label : "\(w.label) ↻\(resetIn(w.resetsAt))"
+        func limitSpec(_ w: RateWindow, joined: Bool, isAgyQuota: Bool) -> ChipSpec {
+            let baseLbl = w.hideReset ? w.label : "\(w.label) ↻\(resetIn(w.resetsAt))"
+            let label = isAgyQuota ? "\(baseLbl) ▾" : baseLbl
             let value = w.customValue ?? "\(Int(w.usedPercent.rounded()))%"
             let bar = max(36, ceil(width(label, labelFont) - width(value, valueFont)) - 6)
-            chip(label, value, gauge: w.usedPercent / 100, gaugeWidth: bar, joined: joined)
+            return ChipSpec(
+                label: label,
+                value: value,
+                gaugePct: w.usedPercent / 100,
+                gaugeWidth: bar,
+                joined: joined,
+                action: isAgyQuota ? .toggleQuotas : nil,
+                labelColor: isAgyQuota ? NSColor(white: 1, alpha: 0.62) : NSColor(white: 1, alpha: 0.45)
+            )
         }
-        if let p = l?.primary { limit(p, joined: false) }
-        if let s = l?.secondary { limit(s, joined: l?.primary != nil) }
-        if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
+
+        if let p = l?.primary {
+            let isAgyQuota = (state.agent == .antigravity && p.label == "QUOTA")
+            specs.append(limitSpec(p, joined: false, isAgyQuota: isAgyQuota))
+        }
+        if let s = l?.secondary {
+            specs.append(limitSpec(s, joined: l?.primary != nil, isAgyQuota: false))
+        }
+        if !d.project.isEmpty {
+            specs.append(ChipSpec(label: "PROJECT", value: d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")))
+        }
+        return specs
+    }
+
+    private static func layout(
+        bounds: CGRect,
+        details d: SessionDetails?,
+        limits l: Limits?,
+        state: DetailsRenderState
+    ) -> [LaidOutChip] {
+        let specs = buildSpecs(details: d, limits: l, state: state)
+        var x = bounds.minX + 54
+        var first = true
+        var out: [LaidOutChip] = []
+
+        for spec in specs {
+            let hPad: CGFloat = spec.action != nil ? 6 : 0
+            let gap = first ? 0 : (spec.joined ? 14 : 17)
+            let room = min(spec.maxWidth, bounds.maxX - 4 - x - CGFloat(gap))
+            let minNeeded: CGFloat = spec.gaugePct == nil
+                ? (24 + hPad * 2)
+                : (spec.gaugeWidth + 6 + width(spec.value, valueFont) + hPad * 2)
+            guard room > minNeeded else { continue }
+
+            var sepX: CGFloat? = nil
+            if !first {
+                if spec.joined {
+                    x += 14
+                } else {
+                    sepX = x + 8
+                    x += 17
+                }
+            }
+            first = false
+
+            let contentX = x + hPad
+            let contentRoom = max(0, room - hPad * 2)
+            let vx = (spec.gaugePct == nil ? 0 : spec.gaugeWidth + 6)
+            let neededW = ceil(max(width(spec.label, labelFont), vx + width(spec.value, valueFont)))
+            let contentW = min(contentRoom, neededW)
+            let chipRect = CGRect(
+                x: x,
+                y: bounds.minY + 1,
+                width: contentW + hPad * 2,
+                height: max(0, bounds.height - 2)
+            )
+            out.append(LaidOutChip(
+                spec: spec,
+                rect: chipRect,
+                contentX: contentX,
+                contentWidth: contentW,
+                drawSeparatorAtX: sepX
+            ))
+            x = chipRect.maxX
+        }
+        return out
+    }
+
+    private static func drawItems(
+        _ c: CGContext,
+        bounds: CGRect,
+        items: [LaidOutChip],
+        state: DetailsRenderState
+    ) {
+        for item in items {
+            if let sepX = item.drawSeparatorAtX {
+                c.setFillColor(CGColor(gray: 1, alpha: 0.15))
+                c.fill(CGRect(x: sepX, y: bounds.minY + 5, width: 1, height: bounds.height - 10))
+            }
+            let spec = item.spec
+            if let action = spec.action {
+                let pressed = (state.highlightedAction == action)
+                let path = CGPath(roundedRect: item.rect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+                let fill: CGColor
+                let stroke: CGColor
+                if let tint = spec.accentTint {
+                    fill = tint.copy(alpha: pressed ? 0.34 : 0.20) ?? CGColor(gray: 1, alpha: 0.14)
+                    stroke = tint.copy(alpha: pressed ? 0.70 : 0.45) ?? CGColor(gray: 1, alpha: 0.25)
+                } else {
+                    fill = CGColor(gray: 1, alpha: pressed ? 0.22 : 0.08)
+                    stroke = CGColor(gray: 1, alpha: pressed ? 0.35 : 0.15)
+                }
+                c.saveGState()
+                c.addPath(path)
+                c.setFillColor(fill)
+                c.fillPath()
+                c.addPath(CGPath(roundedRect: item.rect.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 5, cornerHeight: 5, transform: nil))
+                c.setStrokeColor(stroke)
+                c.setLineWidth(1)
+                c.strokePath()
+                c.restoreGState()
+            }
+
+            let cx = item.contentX
+            let cw = item.contentWidth
+            let vx = cx + (spec.gaugePct == nil ? 0 : spec.gaugeWidth + 6)
+            text(spec.label, labelFont, spec.labelColor, at: NSPoint(x: cx, y: bounds.minY + 1), maxWidth: cw)
+            if let pct = spec.gaugePct {
+                gauge(c, x: cx, y: bounds.minY + 18, pct: pct, width: spec.gaugeWidth, remaining: spec.remainingGauge)
+            }
+            text(spec.value, valueFont, spec.valueColor, at: NSPoint(x: vx, y: bounds.minY + 13), maxWidth: max(0, cw - (vx - cx)))
+        }
+    }
+
+    private static func compactQuotaModelName(_ label: String, totalCount: Int) -> String {
+        var s = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if totalCount >= 4 {
+            if s.hasPrefix("Gemini ") { s = "G" + s.dropFirst(7) }
+            if s.hasPrefix("Claude ") { s = String(s.dropFirst(7)) }
+        }
+        return s.uppercased()
+    }
+
+    private static func compactDisabledTag(_ tag: String) -> String {
+        let lower = tag.lowercased()
+        if lower.contains("ultra") { return "ULTRA" }
+        if lower.contains("pro") { return "PRO" }
+        return tag.isEmpty ? "N/A" : tag.uppercased()
     }
 
     private static func width(_ s: String, _ f: NSFont) -> CGFloat {
@@ -622,16 +908,26 @@ enum DetailsRenderer {
         return m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m"
     }
 
-    static func gauge(_ c: CGContext, x: CGFloat, y: CGFloat, pct: Double, width w: CGFloat = 32) {
+    static func gauge(_ c: CGContext, x: CGFloat, y: CGFloat, pct: Double, width w: CGFloat = 32, remaining: Bool = false) {
         let h: CGFloat = 6
         c.setFillColor(CGColor(gray: 1, alpha: 0.18))
         c.fill(CGRect(x: x, y: y, width: w, height: h))
         let p = min(1, max(0, pct))
-        let color: CGColor = p < 0.6 ? CGColor(srgbRed: 0.55, green: 0.82, blue: 0.49, alpha: 1)
-            : p < 0.85 ? CGColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
-            : CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
-        c.setFillColor(color)
-        c.fill(CGRect(x: x, y: y, width: max(1, w * CGFloat(p)), height: h))
+        let color: CGColor
+        if remaining {
+            color = p >= 0.40 ? CGColor(srgbRed: 0.55, green: 0.82, blue: 0.49, alpha: 1)
+                : p >= 0.15 ? CGColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
+                : CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
+        } else {
+            color = p < 0.6 ? CGColor(srgbRed: 0.55, green: 0.82, blue: 0.49, alpha: 1)
+                : p < 0.85 ? CGColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
+                : CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
+        }
+        let fillW: CGFloat = remaining && p == 0 ? 0 : max(1, w * CGFloat(p))
+        if fillW > 0 {
+            c.setFillColor(color)
+            c.fill(CGRect(x: x, y: y, width: fillW, height: h))
+        }
     }
 
     private static func text(_ s: String, _ f: NSFont, _ col: NSColor, at p: NSPoint, maxWidth: CGFloat = .greatestFiniteMagnitude) {
