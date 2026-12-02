@@ -34,6 +34,11 @@ final class ClaudeMonitor {
     static let cliSessionsDir = claudeHome.appendingPathComponent("sessions")
     static let defaultSettingsURL = claudeHome.appendingPathComponent("settings.json")
     static let effortCycle = ["low", "medium", "high", "xhigh"]
+    static let modelAliases: [(id: String, label: String)] = [
+        ("opus", "Opus"),
+        ("sonnet", "Sonnet"),
+        ("haiku", "Haiku"),
+    ]
 
     private let settingsURL: URL
     private(set) var sessions: [SessionState] = []
@@ -46,8 +51,10 @@ final class ClaudeMonitor {
     private(set) var settingsMTime: Date?
     private var lastPoll = 0.0
     private var lastSettingsCheck = 0.0
+    private var optimisticModel: (value: String, until: Double)?
     private var optimisticEffort: (value: String, until: Double)?
     private var writeSeq = 0
+    private var modelWriteSeq = 0
     private let settingsQueue = DispatchQueue(label: "com.touchbaragents.claude-settings")
     private var transcriptOffsets: [String: UInt64] = [:]
     private var transcriptTails: [String: Data] = [:]
@@ -193,12 +200,24 @@ final class ClaudeMonitor {
     }
 
     func effectiveModelAndEffort(for session: SessionState?) -> (model: String, effort: String) {
-        refreshSettingsIfNeeded(now: CACurrentMediaTime())
-        let rawModel = (session?.model.isEmpty == false) ? session!.model : configuredModel
+        let now = CACurrentMediaTime()
+        refreshSettingsIfNeeded(now: now)
+
+        let rawModel: String
+        if let optM = optimisticModel, now < optM.until {
+            rawModel = optM.value
+        } else if let mtime = settingsMTime, !configuredModel.isEmpty,
+                  session?.lastReply == nil || mtime >= session!.lastReply! {
+            rawModel = configuredModel
+        } else if let sm = session?.model, !sm.isEmpty {
+            rawModel = sm
+        } else {
+            rawModel = configuredModel
+        }
         let model = rawModel.isEmpty ? "" : Self.prettyModel(rawModel)
 
         let effort: String
-        if let opt = optimisticEffort, CACurrentMediaTime() < opt.until {
+        if let opt = optimisticEffort, now < opt.until {
             effort = opt.value
         } else if let mtime = settingsMTime, !configuredEffort.isEmpty,
                   session?.lastReply == nil || mtime >= session!.lastReply! {
@@ -209,6 +228,37 @@ final class ClaudeMonitor {
             effort = configuredEffort
         }
         return (model, effort)
+    }
+
+    func availableModelOptions(activeModel: String) -> [(id: String, label: String, isActive: Bool)] {
+        refreshSettingsIfNeeded(now: CACurrentMediaTime())
+        let activeLower = activeModel.lowercased()
+        let configLower = (optimisticModel.flatMap { CACurrentMediaTime() < $0.until ? $0.value : nil } ?? configuredModel).lowercased()
+        var out: [(id: String, label: String, isActive: Bool)] = []
+        var matchedAny = false
+
+        for item in Self.modelAliases {
+            let isMatch = configLower == item.id || activeLower.contains(item.id)
+            if isMatch { matchedAny = true }
+            out.append((id: item.id, label: item.label, isActive: isMatch))
+        }
+        if !matchedAny, !activeModel.isEmpty {
+            out.insert((id: configLower.isEmpty ? activeModel : configLower, label: Self.prettyModel(activeModel), isActive: true), at: 0)
+        }
+        return out
+    }
+
+    func selectModel(_ modelId: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let now = CACurrentMediaTime()
+        optimisticModel = (modelId, now + 6.0)
+        modelWriteSeq += 1
+        let seq = modelWriteSeq
+        writeSettingsKey("model", value: modelId) { [weak self] result in
+            guard let self, seq == self.modelWriteSeq else { return }
+            self.optimisticModel = nil
+            self.refreshSettingsIfNeeded(now: CACurrentMediaTime(), force: true)
+            completion(result)
+        }
     }
 
     func cycleEffort(currentEffort: String, completion: @escaping (Result<String, Error>) -> Void) {
@@ -224,9 +274,17 @@ final class ClaudeMonitor {
         optimisticEffort = (next, CACurrentMediaTime() + 6.0)
         writeSeq += 1
         let seq = writeSeq
-        let url = settingsURL
+        writeSettingsKey("effortLevel", value: next) { [weak self] result in
+            guard let self, seq == self.writeSeq else { return }
+            self.optimisticEffort = nil
+            self.refreshSettingsIfNeeded(now: CACurrentMediaTime(), force: true)
+            completion(result)
+        }
+    }
 
-        settingsQueue.async { [weak self] in
+    private func writeSettingsKey(_ key: String, value: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let url = settingsURL
+        settingsQueue.async {
             do {
                 let fm = FileManager.default
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -238,23 +296,13 @@ final class ClaudeMonitor {
                     }
                     obj = parsed
                 }
-                obj["effortLevel"] = next
+                obj[key] = value
                 var outData = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
                 outData.append(0x0A)
                 try outData.write(to: url, options: .atomic)
-                DispatchQueue.main.async {
-                    guard let self, seq == self.writeSeq else { return }
-                    self.optimisticEffort = nil
-                    self.refreshSettingsIfNeeded(now: CACurrentMediaTime(), force: true)
-                    completion(.success(next))
-                }
+                DispatchQueue.main.async { completion(.success(value)) }
             } catch {
-                DispatchQueue.main.async {
-                    guard let self, seq == self.writeSeq else { return }
-                    self.optimisticEffort = nil
-                    self.refreshSettingsIfNeeded(now: CACurrentMediaTime(), force: true)
-                    completion(.failure(error))
-                }
+                DispatchQueue.main.async { completion(.failure(error)) }
             }
         }
     }

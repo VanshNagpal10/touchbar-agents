@@ -100,10 +100,13 @@ final class StatusModel {
     private var codexConfigMTime: Date?
     private var codexConfiguredModel = ""
     private var codexConfiguredEffort = ""
+    private var optimisticCodexModel: (value: String, until: Double)?
     private var optimisticCodexEffort: (value: String, until: Double)?
     private var codexWriteSeq = 0
+    private var codexModelsLastFetch = 0.0
+    private var codexModelsInFlight = false
     private let codexConfigQueue = DispatchQueue(label: "com.touchbaragents.codex-config")
-    private(set) var detailsFeedback: (text: String, until: Double, isError: Bool)?
+    private(set) var detailsFeedback: (target: DetailsChipAction, text: String, until: Double, isError: Bool)?
 
     // Background alert tracking & debouncing
     private let wallLaunchTime = Date().timeIntervalSince1970
@@ -598,12 +601,13 @@ final class StatusModel {
             if lines.count > 4, !lines[4].isEmpty { info.project = lines[4] }
             if lines.count > 5, !lines[5].isEmpty { info.branch = lines[5] }
             if lines.count > 6, !lines[6].isEmpty, info.model.isEmpty { info.model = lines[6] }
-            if info.model.isEmpty && !codexConfiguredModel.isEmpty { info.model = codexConfiguredModel }
+            info.model = effectiveCodexModel(sessionModel: info.model, lastReply: info.lastReply, now: now)
             info.effort = effectiveCodexEffort(sessionEffort: info.effort, lastReply: info.lastReply, now: now)
             d = info
-        } else if !codexConfiguredModel.isEmpty || !codexConfiguredEffort.isEmpty || optimisticCodexEffort != nil {
+        } else if !codexConfiguredModel.isEmpty || !codexConfiguredEffort.isEmpty || optimisticCodexModel != nil || optimisticCodexEffort != nil {
             var info = SessionDetails()
-            info.model = codexConfiguredModel.isEmpty ? "Codex" : codexConfiguredModel
+            let resolvedModel = effectiveCodexModel(sessionModel: "", lastReply: nil, now: now)
+            info.model = resolvedModel.isEmpty ? "Codex" : resolvedModel
             info.effort = effectiveCodexEffort(sessionEffort: "", lastReply: nil, now: now)
             d = info
         }
@@ -612,17 +616,47 @@ final class StatusModel {
         return (d, l)
     }
 
-    func detailsRenderState(showingQuotas: Bool, highlightedAction: DetailsChipAction? = nil) -> DetailsRenderState {
+    func detailsRenderState(
+        showingModelPicker: Bool = false,
+        showingQuotas: Bool = false,
+        highlightedAction: DetailsChipAction? = nil
+    ) -> DetailsRenderState {
         let now = CACurrentMediaTime()
-        let activeFeedback: (String, Bool)? = {
+        let activeFeedback: DetailsFeedback? = {
             guard let fb = detailsFeedback, now < fb.until else { return nil }
-            return (fb.text, fb.isError)
+            return DetailsFeedback(target: fb.target, text: fb.text, isError: fb.isError)
         }()
         let agySnap: AntigravityMonitor.UserQuotaSnapshot? = activeAgent == .antigravity ? agy.currentQuota() : nil
-        let activeLabel: String = activeAgent == .antigravity ? (detailInfo().0?.model ?? "") : ""
+        let currentDetails = detailInfo().0
+        let activeLabel: String = activeAgent == .antigravity ? (currentDetails?.model ?? "") : ""
+
+        var modelOptions: [DetailsModelOption] = []
+        if showingModelPicker && (activeAgent == .codex || activeAgent == .claude) {
+            if activeAgent == .codex {
+                let activeSlug = currentDetails?.model ?? codexConfiguredModel
+                let catalogModels = ModelCatalog.shared.availableModels()
+                modelOptions = catalogModels.map {
+                    DetailsModelOption(id: $0.slug, label: $0.displayName, isActive: $0.slug == activeSlug)
+                }
+                if !activeSlug.isEmpty && activeSlug != "Codex" && !modelOptions.contains(where: { $0.id == activeSlug }) {
+                    modelOptions.insert(
+                        DetailsModelOption(id: activeSlug, label: ModelCatalog.shared.displayName(for: activeSlug), isActive: true),
+                        at: 0
+                    )
+                }
+            } else {
+                let activeModel = currentDetails?.model ?? ""
+                modelOptions = claude.availableModelOptions(activeModel: activeModel).map {
+                    DetailsModelOption(id: $0.id, label: $0.label, isActive: $0.isActive)
+                }
+            }
+        }
+
         return DetailsRenderState(
             agent: activeAgent,
+            showModelPicker: showingModelPicker && (activeAgent == .codex || activeAgent == .claude),
             showModelQuotas: activeAgent == .antigravity && showingQuotas,
+            availableModels: modelOptions,
             quotaSnapshot: agySnap,
             activeModelLabel: activeLabel,
             highlightedAction: highlightedAction,
@@ -635,7 +669,80 @@ final class StatusModel {
         detailCache = nil
     }
 
-    // MARK: Interactive Effort Cycling (Codex & Claude Code)
+    func refreshCodexModelsIfNeeded(force: Bool = false) {
+        let now = CACurrentMediaTime()
+        guard !codexModelsInFlight, force || now - codexModelsLastFetch >= 300 else { return }
+        codexModelsInFlight = true
+        codexModelsLastFetch = now
+        codexConfigQueue.async { [weak self] in
+            let models = Self.fetchCodexServerModels()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.codexModelsInFlight = false
+                if !models.isEmpty {
+                    ModelCatalog.shared.updateFromServerModels(models)
+                    self.detailCache = nil
+                }
+            }
+        }
+    }
+
+    // MARK: Interactive Model & Effort Switching (Codex & Claude Code)
+
+    func selectActiveAgentModel(_ modelId: String) {
+        let now = CACurrentMediaTime()
+        if activeAgent == .claude {
+            let pretty = ClaudeMonitor.prettyModel(modelId)
+            detailCache = nil
+            detailsFeedback = (.toggleModelPicker, "SAVING…", now + 1.5, false)
+            showToast("Claude model: \(pretty)")
+            claude.selectModel(modelId) { [weak self] result in
+                guard let self else { return }
+                self.detailCache = nil
+                switch result {
+                case .success:
+                    self.detailsFeedback = (.toggleModelPicker, "SAVED ✓", CACurrentMediaTime() + 1.4, false)
+                case .failure:
+                    self.detailsFeedback = (.toggleModelPicker, "SAVE FAILED", CACurrentMediaTime() + 2.0, true)
+                    self.showToast("Failed to save Claude model")
+                }
+            }
+            return
+        }
+
+        if activeAgent == .codex {
+            refreshCodexConfigIfNeeded(now: now, force: true)
+            let display = ModelCatalog.shared.displayName(for: modelId)
+            optimisticCodexModel = (modelId, now + 8.0)
+
+            var edits: [[String: Any]] = [[
+                "keyPath": "model",
+                "mergeStrategy": "replace",
+                "value": modelId,
+            ]]
+            var adjustedEffort: String? = nil
+            let curEffort = (detailInfo().0?.effort ?? codexConfiguredEffort).lowercased()
+            let supported = ModelCatalog.shared.supportedEfforts(for: modelId)
+            if !curEffort.isEmpty && !supported.isEmpty && !supported.contains(curEffort) {
+                let fallback = ModelCatalog.shared.defaultEffort(for: modelId)
+                let chosen = supported.contains(fallback) ? fallback : (supported.first ?? "medium")
+                adjustedEffort = chosen
+                optimisticCodexEffort = (chosen, now + 8.0)
+                edits.append([
+                    "keyPath": "model_reasoning_effort",
+                    "mergeStrategy": "replace",
+                    "value": chosen,
+                ])
+            }
+
+            codexWriteSeq += 1
+            let seq = codexWriteSeq
+            detailCache = nil
+            detailsFeedback = (.toggleModelPicker, "SAVING…", now + 1.5, false)
+            showToast("Codex model: \(display)")
+            writeCodexConfigEdits(edits, seq: seq, successFeedback: (.toggleModelPicker, "SAVED ✓"), failureToast: "Failed to update Codex model", clearEffortOnFinish: adjustedEffort != nil)
+        }
+    }
 
     func cycleActiveAgentEffort() {
         let now = CACurrentMediaTime()
@@ -649,16 +756,16 @@ final class StatusModel {
                 return normalized == "low" ? "medium" : "low"
             }()
             detailCache = nil
-            detailsFeedback = ("EFFORT → \(next.uppercased())", now + 1.5, false)
+            detailsFeedback = (.cycleEffort, "SAVING…", now + 1.5, false)
             showToast("Claude effort: \(next)")
             claude.cycleEffort(currentEffort: cur) { [weak self] result in
                 guard let self else { return }
                 self.detailCache = nil
                 switch result {
-                case .success(let saved):
-                    self.detailsFeedback = ("EFFORT → \(saved.uppercased()) ✓", CACurrentMediaTime() + 1.4, false)
+                case .success:
+                    self.detailsFeedback = (.cycleEffort, "SAVED ✓", CACurrentMediaTime() + 1.4, false)
                 case .failure:
-                    self.detailsFeedback = ("SAVE FAILED", CACurrentMediaTime() + 2.0, true)
+                    self.detailsFeedback = (.cycleEffort, "SAVE FAILED", CACurrentMediaTime() + 2.0, true)
                     self.showToast("Failed to save Claude effort")
                 }
             }
@@ -667,21 +774,40 @@ final class StatusModel {
 
         if activeAgent == .codex {
             refreshCodexConfigIfNeeded(now: now, force: true)
-            let cur = (detailInfo().0?.effort ?? codexConfiguredEffort).lowercased()
+            let d = detailInfo().0
+            let modelSlug = d?.model ?? codexConfiguredModel
+            let cycle = ModelCatalog.shared.supportedEfforts(for: modelSlug, allowed: Self.effortCycle)
+            let cur = (d?.effort ?? codexConfiguredEffort).lowercased()
             let next: String
-            if let idx = Self.effortCycle.firstIndex(of: cur) {
-                next = Self.effortCycle[(idx + 1) % Self.effortCycle.count]
+            if let idx = cycle.firstIndex(of: cur) {
+                next = cycle[(idx + 1) % cycle.count]
             } else {
-                next = cur == "low" ? "medium" : "low"
+                next = cur == "low" && cycle.count > 1 ? cycle[1] : (cycle.first ?? "medium")
             }
             optimisticCodexEffort = (next, now + 8.0)
             codexWriteSeq += 1
             let seq = codexWriteSeq
             detailCache = nil
-            detailsFeedback = ("EFFORT → \(next.uppercased())", now + 1.5, false)
+            detailsFeedback = (.cycleEffort, "SAVING…", now + 1.5, false)
             showToast("Reasoning effort: \(next)")
-            writeCodexReasoningEffort(next, seq: seq)
+            let edits: [[String: Any]] = [[
+                "keyPath": "model_reasoning_effort",
+                "mergeStrategy": "replace",
+                "value": next,
+            ]]
+            writeCodexConfigEdits(edits, seq: seq, successFeedback: (.cycleEffort, "SAVED ✓"), failureToast: "Failed to update Codex effort", clearEffortOnFinish: true)
         }
+    }
+
+    private func effectiveCodexModel(sessionModel: String, lastReply: Date?, now: Double) -> String {
+        if let opt = optimisticCodexModel, now < opt.until {
+            return opt.value
+        }
+        if let mtime = codexConfigMTime, !codexConfiguredModel.isEmpty,
+           lastReply == nil || mtime >= lastReply! {
+            return codexConfiguredModel
+        }
+        return sessionModel.isEmpty ? codexConfiguredModel : sessionModel
     }
 
     private func effectiveCodexEffort(sessionEffort: String, lastReply: Date?, now: Double) -> String {
@@ -740,26 +866,64 @@ final class StatusModel {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    private func writeCodexReasoningEffort(_ effort: String, seq: Int) {
+    private func writeCodexConfigEdits(
+        _ edits: [[String: Any]],
+        seq: Int,
+        successFeedback: (target: DetailsChipAction, text: String),
+        failureToast: String,
+        clearEffortOnFinish: Bool
+    ) {
         codexConfigQueue.async { [weak self] in
-            let ok = Self.runCodexBatchWrite(keyPath: "model_reasoning_effort", value: effort)
+            let res = Self.runCodexAppServerRPC(
+                method: "config/batchWrite",
+                params: ["edits": edits, "reloadUserConfig": true]
+            )
+            let ok = (res != nil && res?["error"] == nil && res?["result"] != nil)
             DispatchQueue.main.async {
                 guard let self, seq == self.codexWriteSeq else { return }
-                self.optimisticCodexEffort = nil
+                self.optimisticCodexModel = nil
+                if clearEffortOnFinish { self.optimisticCodexEffort = nil }
                 self.refreshCodexConfigIfNeeded(now: CACurrentMediaTime(), force: true)
                 self.detailCache = nil
                 if ok {
-                    self.detailsFeedback = ("EFFORT → \(effort.uppercased()) ✓", CACurrentMediaTime() + 1.4, false)
+                    self.detailsFeedback = (successFeedback.target, successFeedback.text, CACurrentMediaTime() + 1.4, false)
                 } else {
-                    self.detailsFeedback = ("SAVE FAILED", CACurrentMediaTime() + 2.0, true)
-                    self.showToast("Failed to update Codex effort")
+                    self.detailsFeedback = (successFeedback.target, "SAVE FAILED", CACurrentMediaTime() + 2.0, true)
+                    self.showToast(failureToast)
                 }
             }
         }
     }
 
-    private static func runCodexBatchWrite(keyPath: String, value: Any) -> Bool {
-        guard let bin = codexExecutablePath() else { return false }
+    private static func fetchCodexServerModels() -> [ModelCatalog.CodexModelOption] {
+        guard let res = runCodexAppServerRPC(method: "model/list", params: ["includeHidden": false]),
+              res["error"] == nil,
+              let result = res["result"] as? [String: Any],
+              let list = result["data"] as? [[String: Any]] else { return [] }
+        var out: [ModelCatalog.CodexModelOption] = []
+        for (idx, item) in list.enumerated() {
+            if (item["hidden"] as? Bool) == true { continue }
+            guard let slug = (item["model"] as? String) ?? (item["id"] as? String), !slug.isEmpty else { continue }
+            let display = (item["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ModelCatalog.formatSlug(slug)
+            let defEff = (item["defaultReasoningEffort"] as? String) ?? "medium"
+            let rawEffs = (item["supportedReasoningEfforts"] as? [[String: Any]] ?? [])
+                .compactMap { $0["reasoningEffort"] as? String }
+            let isDefault = (item["isDefault"] as? Bool) ?? false
+            out.append(ModelCatalog.CodexModelOption(
+                slug: slug,
+                displayName: display,
+                contextWindow: nil,
+                defaultEffort: defEff,
+                supportedEfforts: rawEffs,
+                priority: idx,
+                isDefault: isDefault
+            ))
+        }
+        return out
+    }
+
+    private static func runCodexAppServerRPC(method: String, params: [String: Any]) -> [String: Any]? {
+        guard let bin = codexExecutablePath() else { return nil }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: bin)
         proc.arguments = ["app-server"]
@@ -801,7 +965,7 @@ final class StatusModel {
             try proc.run()
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
-            return false
+            return nil
         }
 
         defer {
@@ -847,24 +1011,17 @@ final class StatusModel {
                 "capabilities": ["experimentalApi": true],
             ],
         ]
-        guard send(initReq), let initRes = waitResponse(id: 1), initRes["error"] == nil else { return false }
-        guard send(["jsonrpc": "2.0", "method": "initialized"]) else { return false }
+        guard send(initReq), let initRes = waitResponse(id: 1), initRes["error"] == nil else { return nil }
+        guard send(["jsonrpc": "2.0", "method": "initialized"]) else { return nil }
 
-        let writeReq: [String: Any] = [
+        let rpcReq: [String: Any] = [
             "jsonrpc": "2.0",
             "id": 2,
-            "method": "config/batchWrite",
-            "params": [
-                "edits": [[
-                    "keyPath": keyPath,
-                    "mergeStrategy": "replace",
-                    "value": value,
-                ]],
-                "reloadUserConfig": true,
-            ],
+            "method": method,
+            "params": params,
         ]
-        guard send(writeReq), let writeRes = waitResponse(id: 2) else { return false }
-        return writeRes["error"] == nil && writeRes["result"] != nil
+        guard send(rpcReq) else { return nil }
+        return waitResponse(id: 2)
     }
 
     private func findRolloutPath(sessionId: String) -> String? {
@@ -1504,18 +1661,23 @@ final class MascotView: NSView {
     private var swallowTap = false
     private var highlightedActionId: String?
     private var highlightedDetailsAction: DetailsChipAction?
+    var showingModelPicker = false
     var showingQuotas = false
     var detailsUntil: Double = 0
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
     func toggleDetails() {
         if showingDetails {
             detailsUntil = 0
+            showingModelPicker = false
             showingQuotas = false
         } else {
+            showingModelPicker = false
             showingQuotas = false
             detailsUntil = CACurrentMediaTime() + 15
             if model.activeAgent == .antigravity {
                 model.refreshAntigravityQuotas()
+            } else if model.activeAgent == .codex {
+                model.refreshCodexModelsIfNeeded()
             }
         }
     }
@@ -1546,7 +1708,7 @@ final class MascotView: NSView {
             if showingDetails {
                 if pt.x >= 50 {
                     let (d, l) = model.detailInfo()
-                    let state = model.detailsRenderState(showingQuotas: showingQuotas)
+                    let state = model.detailsRenderState(showingModelPicker: showingModelPicker, showingQuotas: showingQuotas)
                     highlightedDetailsAction = DetailsRenderer.hitTargets(in: bounds, details: d, limits: l, state: state)
                         .first(where: { $0.rect.insetBy(dx: -3, dy: -2).contains(pt) })?.action
                     if highlightedDetailsAction != nil { needsDisplay = true }
@@ -1588,7 +1750,7 @@ final class MascotView: NSView {
                 return
             }
             let (d, l) = model.detailInfo()
-            let state = model.detailsRenderState(showingQuotas: showingQuotas)
+            let state = model.detailsRenderState(showingModelPicker: showingModelPicker, showingQuotas: showingQuotas)
             if let hit = DetailsRenderer.hitTargets(in: bounds, details: d, limits: l, state: state)
                 .first(where: { $0.rect.insetBy(dx: -3, dy: -2).contains(pt) }) {
                 highlightedDetailsAction = hit.action
@@ -1598,18 +1760,30 @@ final class MascotView: NSView {
                 }
                 detailsUntil = CACurrentMediaTime() + 15
                 switch hit.action {
+                case .toggleModelPicker:
+                    showingModelPicker.toggle()
+                    showingQuotas = false
+                    if showingModelPicker && model.activeAgent == .codex {
+                        model.refreshCodexModelsIfNeeded()
+                    }
+                case .selectModel(let modelId):
+                    model.selectActiveAgentModel(modelId)
+                    showingModelPicker = false
                 case .cycleEffort:
                     model.cycleActiveAgentEffort()
                 case .toggleQuotas:
                     showingQuotas.toggle()
+                    showingModelPicker = false
                     if showingQuotas { model.refreshAntigravityQuotas() }
                 case .returnDetails:
+                    showingModelPicker = false
                     showingQuotas = false
                 }
                 needsDisplay = true
                 return
             }
             detailsUntil = 0
+            showingModelPicker = false
             showingQuotas = false
             needsDisplay = true
             return
@@ -1643,11 +1817,17 @@ final class MascotView: NSView {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if showingDetails {
             if model.activeAgent != .antigravity && showingQuotas { showingQuotas = false }
+            if model.activeAgent == .antigravity && showingModelPicker { showingModelPicker = false }
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
             let (d, l) = model.detailInfo()
-            let state = model.detailsRenderState(showingQuotas: showingQuotas, highlightedAction: highlightedDetailsAction)
+            let state = model.detailsRenderState(
+                showingModelPicker: showingModelPicker,
+                showingQuotas: showingQuotas,
+                highlightedAction: highlightedDetailsAction
+            )
             DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l, state: state)
         } else {
+            if showingModelPicker { showingModelPicker = false }
             if showingQuotas { showingQuotas = false }
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact, highlightedActionId: highlightedActionId)
         }
@@ -1800,10 +1980,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     @objc func hideBar() { PrivateTouchBar.minimize(bar) }
     @objc func showDetailsBar() {
         showBar()
+        fullView.showingModelPicker = false
         fullView.showingQuotas = false
         fullView.detailsUntil = CACurrentMediaTime() + 15
         if model.activeAgent == .antigravity {
             model.refreshAntigravityQuotas()
+        } else if model.activeAgent == .codex {
+            model.refreshCodexModelsIfNeeded()
         }
         fullView.needsDisplay = true
     }

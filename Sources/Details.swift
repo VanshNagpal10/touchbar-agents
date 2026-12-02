@@ -5,48 +5,159 @@ import Cocoa
 final class ModelCatalog {
     static let shared = ModelCatalog()
 
+    struct CodexModelOption: Equatable {
+        let slug: String
+        let displayName: String
+        let contextWindow: Int?
+        let defaultEffort: String
+        let supportedEfforts: [String]
+        let priority: Int
+        let isDefault: Bool
+    }
+
     private struct Entry {
         let displayName: String
         let contextWindow: Int?
+        let defaultEffort: String
+        let supportedEfforts: [String]
+        let visibleInPicker: Bool
+        let priority: Int
     }
 
     private let cacheURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/models_cache.json")
+    private let lock = NSLock()
     private var lastCheck = 0.0
     private var lastMTime: Date?
     private var entries: [String: Entry] = [:]
+    private var serverModels: [CodexModelOption] = []
 
     private init() { reloadIfNeeded(force: true) }
 
     func reloadIfNeeded(force: Bool = false) {
         let now = CACurrentMediaTime()
-        guard force || now - lastCheck >= 10 else { return }
-        lastCheck = now
+        lock.lock()
+        let skipTime = !force && now - lastCheck < 10
+        let prevMTime = lastMTime
+        lock.unlock()
+        guard !skipTime else { return }
+
         let mtime = (try? FileManager.default.attributesOfItem(atPath: cacheURL.path))?[.modificationDate] as? Date
-        guard force || mtime != lastMTime else { return }
-        lastMTime = mtime
+        guard force || mtime != prevMTime else {
+            lock.lock(); lastCheck = now; lock.unlock()
+            return
+        }
+
         guard let data = try? Data(contentsOf: cacheURL),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = root["models"] as? [[String: Any]] else { return }
+              let list = root["models"] as? [[String: Any]] else {
+            lock.lock(); lastCheck = now; lastMTime = mtime; lock.unlock()
+            return
+        }
+
         var map: [String: Entry] = [:]
         for item in list {
             guard let slug = item["slug"] as? String, !slug.isEmpty else { continue }
             let name = (item["display_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Self.formatSlug(slug)
             let ctx = (item["context_window"] as? Int).flatMap { $0 > 0 ? $0 : nil }
-            map[slug] = Entry(displayName: name, contextWindow: ctx)
+            let defEff = (item["default_reasoning_level"] as? String) ?? "medium"
+            let rawLevels = (item["supported_reasoning_levels"] as? [[String: Any]] ?? [])
+                .compactMap { $0["effort"] as? String }
+            let vis = (item["visibility"] as? String ?? "list") == "list"
+            let prio = (item["priority"] as? Int) ?? 999
+            map[slug] = Entry(
+                displayName: name,
+                contextWindow: ctx,
+                defaultEffort: defEff,
+                supportedEfforts: rawLevels,
+                visibleInPicker: vis,
+                priority: prio
+            )
         }
+        lock.lock()
+        lastCheck = now
+        lastMTime = mtime
         entries = map
+        lock.unlock()
+    }
+
+    func updateFromServerModels(_ items: [CodexModelOption]) {
+        guard !items.isEmpty else { return }
+        lock.lock()
+        serverModels = items
+        for item in items {
+            let prev = entries[item.slug]
+            entries[item.slug] = Entry(
+                displayName: item.displayName,
+                contextWindow: prev?.contextWindow ?? item.contextWindow,
+                defaultEffort: item.defaultEffort,
+                supportedEfforts: item.supportedEfforts.isEmpty ? (prev?.supportedEfforts ?? []) : item.supportedEfforts,
+                visibleInPicker: true,
+                priority: item.priority
+            )
+        }
+        lock.unlock()
+    }
+
+    func availableModels() -> [CodexModelOption] {
+        reloadIfNeeded()
+        lock.lock()
+        let srv = serverModels
+        let map = entries
+        lock.unlock()
+        if !srv.isEmpty { return srv }
+        return map
+            .filter { $0.value.visibleInPicker }
+            .sorted {
+                if $0.value.priority != $1.value.priority { return $0.value.priority < $1.value.priority }
+                return $0.value.displayName < $1.value.displayName
+            }
+            .map {
+                CodexModelOption(
+                    slug: $0.key,
+                    displayName: $0.value.displayName,
+                    contextWindow: $0.value.contextWindow,
+                    defaultEffort: $0.value.defaultEffort,
+                    supportedEfforts: $0.value.supportedEfforts,
+                    priority: $0.value.priority,
+                    isDefault: false
+                )
+            }
+    }
+
+    func supportedEfforts(for slug: String, allowed: [String] = ["low", "medium", "high", "xhigh"]) -> [String] {
+        reloadIfNeeded()
+        lock.lock()
+        let e = entries[slug]
+        lock.unlock()
+        guard let supported = e?.supportedEfforts, !supported.isEmpty else { return allowed }
+        let filtered = allowed.filter { supported.contains($0) }
+        return filtered.isEmpty ? allowed : filtered
+    }
+
+    func defaultEffort(for slug: String) -> String {
+        reloadIfNeeded()
+        lock.lock()
+        let e = entries[slug]
+        lock.unlock()
+        return e?.defaultEffort ?? "medium"
     }
 
     func displayName(for slug: String) -> String {
         guard !slug.isEmpty else { return "" }
         reloadIfNeeded()
-        return entries[slug]?.displayName ?? Self.formatSlug(slug)
+        lock.lock()
+        let name = entries[slug]?.displayName
+        lock.unlock()
+        return name ?? Self.formatSlug(slug)
     }
 
     func contextWindow(for slug: String) -> Int? {
         guard !slug.isEmpty else { return nil }
         reloadIfNeeded()
-        return entries[slug]?.contextWindow
+        lock.lock()
+        let ctx = entries[slug]?.contextWindow
+        lock.unlock()
+        return ctx
     }
 
     static func formatSlug(_ slug: String) -> String {
@@ -552,7 +663,9 @@ func compactTokens(_ n: Int) -> String {
     return "\(n)"
 }
 
-enum DetailsChipAction: String {
+enum DetailsChipAction: Equatable {
+    case toggleModelPicker
+    case selectModel(String)
     case cycleEffort
     case toggleQuotas
     case returnDetails
@@ -563,30 +676,79 @@ struct DetailsChipHit {
     let rect: CGRect
 }
 
+struct DetailsModelOption: Equatable {
+    let id: String
+    let label: String
+    let isActive: Bool
+}
+
+struct DetailsFeedback: Equatable {
+    let target: DetailsChipAction
+    let text: String
+    let isError: Bool
+}
+
 struct DetailsRenderState {
     var agent: AgentKind = .codex
+    var showModelPicker: Bool = false
     var showModelQuotas: Bool = false
+    var availableModels: [DetailsModelOption] = []
     var quotaSnapshot: AntigravityMonitor.UserQuotaSnapshot? = nil
     var activeModelLabel: String = ""
     var highlightedAction: DetailsChipAction? = nil
-    var feedback: (text: String, isError: Bool)? = nil
+    var feedback: DetailsFeedback? = nil
 }
 
 enum DetailsRenderer {
     private static let labelFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+    private static let buttonFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+    private enum ButtonTone {
+        case standard
+        case back
+        case activeModel
+        case success
+        case error
+
+        func fill(pressed: Bool) -> CGColor {
+            switch self {
+            case .standard:
+                return pressed
+                    ? CGColor(srgbRed: 0.245, green: 0.255, blue: 0.295, alpha: 1)
+                    : CGColor(srgbRed: 0.160, green: 0.165, blue: 0.192, alpha: 1)
+            case .back:
+                return pressed
+                    ? CGColor(srgbRed: 0.235, green: 0.215, blue: 0.365, alpha: 1)
+                    : CGColor(srgbRed: 0.165, green: 0.150, blue: 0.265, alpha: 1)
+            case .activeModel:
+                return pressed
+                    ? CGColor(srgbRed: 0.190, green: 0.305, blue: 0.455, alpha: 1)
+                    : CGColor(srgbRed: 0.140, green: 0.225, blue: 0.340, alpha: 1)
+            case .success:
+                return pressed
+                    ? CGColor(srgbRed: 0.145, green: 0.350, blue: 0.230, alpha: 1)
+                    : CGColor(srgbRed: 0.105, green: 0.265, blue: 0.172, alpha: 1)
+            case .error:
+                return pressed
+                    ? CGColor(srgbRed: 0.380, green: 0.165, blue: 0.175, alpha: 1)
+                    : CGColor(srgbRed: 0.280, green: 0.125, blue: 0.135, alpha: 1)
+            }
+        }
+    }
 
     private struct ChipSpec {
         var label: String
         var value: String
+        var singleLine: Bool = false
         var gaugePct: Double? = nil
         var remainingGauge: Bool = false
         var gaugeWidth: CGFloat = 32
         var joined: Bool = false
         var maxWidth: CGFloat = .greatestFiniteMagnitude
         var action: DetailsChipAction? = nil
-        var accentTint: CGColor? = nil
-        var labelColor: NSColor = NSColor(white: 1, alpha: 0.45)
+        var buttonTone: ButtonTone = .standard
+        var labelColor: NSColor = NSColor(white: 1, alpha: 0.48)
         var valueColor: NSColor = .white
     }
 
@@ -617,6 +779,17 @@ enum DetailsRenderer {
         limits l: Limits?,
         state: DetailsRenderState = DetailsRenderState()
     ) {
+        if state.showModelPicker && (state.agent == .codex || state.agent == .claude) {
+            let items = layout(bounds: bounds, details: d, limits: l, state: state)
+            drawItems(c, bounds: bounds, items: items, state: state)
+            if items.count <= 1 {
+                let emptyX = (items.last?.rect.maxX ?? bounds.minX + 54) + 12
+                text("No models available yet", NSFont.systemFont(ofSize: 11.5), NSColor(white: 1, alpha: 0.55),
+                     at: NSPoint(x: emptyX, y: bounds.midY - 7.5), maxWidth: max(0, bounds.maxX - 6 - emptyX))
+            }
+            return
+        }
+
         if state.agent == .antigravity && state.showModelQuotas {
             let items = layout(bounds: bounds, details: d, limits: l, state: state)
             drawItems(c, bounds: bounds, items: items, state: state)
@@ -644,13 +817,39 @@ enum DetailsRenderer {
         limits l: Limits?,
         state: DetailsRenderState
     ) -> [ChipSpec] {
+        if state.showModelPicker && (state.agent == .codex || state.agent == .claude) {
+            var specs: [ChipSpec] = [
+                ChipSpec(
+                    label: "",
+                    value: "‹ Back",
+                    singleLine: true,
+                    action: .returnDetails,
+                    buttonTone: .back,
+                    valueColor: .white
+                )
+            ]
+            for m in state.availableModels {
+                let title = m.isActive ? "• \(m.label)" : m.label
+                specs.append(ChipSpec(
+                    label: "",
+                    value: title,
+                    singleLine: true,
+                    maxWidth: 148,
+                    action: .selectModel(m.id),
+                    buttonTone: m.isActive ? .activeModel : .standard,
+                    valueColor: .white
+                ))
+            }
+            return specs
+        }
+
         if state.agent == .antigravity && state.showModelQuotas {
             var specs: [ChipSpec] = [
                 ChipSpec(
                     label: "QUOTA LEFT",
                     value: "‹ Back",
                     action: .returnDetails,
-                    accentTint: CGColor(srgbRed: 0.545, green: 0.486, blue: 1.0, alpha: 1),
+                    buttonTone: .back,
                     labelColor: NSColor(srgbRed: 0.306, green: 0.902, blue: 1.0, alpha: 0.9),
                     valueColor: .white
                 )
@@ -709,34 +908,58 @@ enum DetailsRenderer {
                 specs.append(ChipSpec(
                     label: lbl,
                     value: modelValue,
-                    maxWidth: 132,
+                    maxWidth: 172,
                     action: .toggleQuotas,
-                    labelColor: NSColor(white: 1, alpha: 0.62)
+                    buttonTone: .standard,
+                    labelColor: NSColor(white: 1, alpha: 0.60)
                 ))
             } else {
-                let lbl: String
-                let lblColor: NSColor
-                let tint: CGColor?
-                if let fb = state.feedback {
-                    lbl = fb.text
-                    lblColor = fb.isError
-                        ? NSColor(srgbRed: 0.96, green: 0.46, blue: 0.42, alpha: 1)
-                        : NSColor(srgbRed: 0.45, green: 0.90, blue: 0.56, alpha: 1)
-                    tint = fb.isError
-                        ? CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
-                        : CGColor(srgbRed: 0.30, green: 0.82, blue: 0.48, alpha: 1)
+                let modelFeedback = (state.feedback?.target == .toggleModelPicker) ? state.feedback : nil
+                let modelLbl: String
+                let modelLblCol: NSColor
+                let modelTone: ButtonTone
+                if let fb = modelFeedback {
+                    modelLbl = fb.text
+                    modelLblCol = fb.isError
+                        ? NSColor(srgbRed: 0.96, green: 0.56, blue: 0.52, alpha: 1)
+                        : NSColor(srgbRed: 0.52, green: 0.92, blue: 0.62, alpha: 1)
+                    modelTone = fb.isError ? .error : .success
                 } else {
-                    lbl = d.effort.isEmpty ? "MODEL ↻" : "MODEL · \(d.effort.uppercased()) ↻"
-                    lblColor = NSColor(white: 1, alpha: 0.62)
-                    tint = nil
+                    modelLbl = "MODEL ▾"
+                    modelLblCol = NSColor(white: 1, alpha: 0.60)
+                    modelTone = .standard
                 }
                 specs.append(ChipSpec(
-                    label: lbl,
+                    label: modelLbl,
                     value: modelValue,
-                    maxWidth: 138,
+                    maxWidth: 132,
+                    action: .toggleModelPicker,
+                    buttonTone: modelTone,
+                    labelColor: modelLblCol
+                ))
+
+                let effortFeedback = (state.feedback?.target == .cycleEffort) ? state.feedback : nil
+                let effLbl: String
+                let effLblCol: NSColor
+                let effTone: ButtonTone
+                if let fb = effortFeedback {
+                    effLbl = fb.text
+                    effLblCol = fb.isError
+                        ? NSColor(srgbRed: 0.96, green: 0.56, blue: 0.52, alpha: 1)
+                        : NSColor(srgbRed: 0.52, green: 0.92, blue: 0.62, alpha: 1)
+                    effTone = fb.isError ? .error : .success
+                } else {
+                    effLbl = "EFFORT ↻"
+                    effLblCol = NSColor(white: 1, alpha: 0.60)
+                    effTone = .standard
+                }
+                specs.append(ChipSpec(
+                    label: effLbl,
+                    value: formatEffortDisplay(d.effort),
+                    maxWidth: effortFeedback != nil ? 96 : 86,
                     action: .cycleEffort,
-                    accentTint: tint,
-                    labelColor: lblColor
+                    buttonTone: effTone,
+                    labelColor: effLblCol
                 ))
             }
         }
@@ -765,7 +988,8 @@ enum DetailsRenderer {
                 gaugeWidth: bar,
                 joined: joined,
                 action: isAgyQuota ? .toggleQuotas : nil,
-                labelColor: isAgyQuota ? NSColor(white: 1, alpha: 0.62) : NSColor(white: 1, alpha: 0.45)
+                buttonTone: .standard,
+                labelColor: isAgyQuota ? NSColor(white: 1, alpha: 0.60) : NSColor(white: 1, alpha: 0.45)
             )
         }
 
@@ -790,39 +1014,57 @@ enum DetailsRenderer {
     ) -> [LaidOutChip] {
         let specs = buildSpecs(details: d, limits: l, state: state)
         var x = bounds.minX + 54
+        var prevIsButton = false
         var first = true
         var out: [LaidOutChip] = []
 
         for spec in specs {
-            let hPad: CGFloat = spec.action != nil ? 6 : 0
-            let gap = first ? 0 : (spec.joined ? 14 : 17)
-            let room = min(spec.maxWidth, bounds.maxX - 4 - x - CGFloat(gap))
+            let isButton = (spec.action != nil)
+            let hPad: CGFloat = isButton ? (spec.singleLine ? 12 : 10) : 0
+            let gap: CGFloat
+            let showSep: Bool
+            if first {
+                gap = 0
+                showSep = false
+            } else if isButton && prevIsButton {
+                gap = 6
+                showSep = false
+            } else if spec.joined {
+                gap = 12
+                showSep = false
+            } else {
+                gap = 15
+                showSep = true
+            }
+
+            let room = min(spec.maxWidth, bounds.maxX - 4 - x - gap)
+            let valFont = spec.singleLine ? buttonFont : valueFont
             let minNeeded: CGFloat = spec.gaugePct == nil
-                ? (24 + hPad * 2)
-                : (spec.gaugeWidth + 6 + width(spec.value, valueFont) + hPad * 2)
+                ? (22 + hPad * 2)
+                : (spec.gaugeWidth + 6 + width(spec.value, valFont) + hPad * 2)
             guard room > minNeeded else { continue }
 
             var sepX: CGFloat? = nil
             if !first {
-                if spec.joined {
-                    x += 14
-                } else {
-                    sepX = x + 8
-                    x += 17
-                }
+                if showSep { sepX = x + 7 }
+                x += gap
             }
             first = false
+            prevIsButton = isButton
 
             let contentX = x + hPad
             let contentRoom = max(0, room - hPad * 2)
             let vx = (spec.gaugePct == nil ? 0 : spec.gaugeWidth + 6)
-            let neededW = ceil(max(width(spec.label, labelFont), vx + width(spec.value, valueFont)))
+            let lblW = spec.singleLine ? 0 : width(spec.label, labelFont)
+            let neededW = ceil(max(lblW, vx + width(spec.value, valFont)))
             let contentW = min(contentRoom, neededW)
+            let btnY: CGFloat = spec.singleLine ? bounds.minY + 2 : bounds.minY + 1
+            let btnH: CGFloat = spec.singleLine ? max(0, bounds.height - 4) : max(0, bounds.height - 2)
             let chipRect = CGRect(
                 x: x,
-                y: bounds.minY + 1,
+                y: btnY,
                 width: contentW + hPad * 2,
-                height: max(0, bounds.height - 2)
+                height: btnH
             )
             out.append(LaidOutChip(
                 spec: spec,
@@ -850,35 +1092,41 @@ enum DetailsRenderer {
             let spec = item.spec
             if let action = spec.action {
                 let pressed = (state.highlightedAction == action)
-                let path = CGPath(roundedRect: item.rect, cornerWidth: 5, cornerHeight: 5, transform: nil)
-                let fill: CGColor
-                let stroke: CGColor
-                if let tint = spec.accentTint {
-                    fill = tint.copy(alpha: pressed ? 0.34 : 0.20) ?? CGColor(gray: 1, alpha: 0.14)
-                    stroke = tint.copy(alpha: pressed ? 0.70 : 0.45) ?? CGColor(gray: 1, alpha: 0.25)
-                } else {
-                    fill = CGColor(gray: 1, alpha: pressed ? 0.22 : 0.08)
-                    stroke = CGColor(gray: 1, alpha: pressed ? 0.35 : 0.15)
-                }
+                let path = CGPath(roundedRect: item.rect, cornerWidth: 6, cornerHeight: 6, transform: nil)
                 c.saveGState()
                 c.addPath(path)
-                c.setFillColor(fill)
+                c.setFillColor(spec.buttonTone.fill(pressed: pressed))
                 c.fillPath()
-                c.addPath(CGPath(roundedRect: item.rect.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 5, cornerHeight: 5, transform: nil))
-                c.setStrokeColor(stroke)
-                c.setLineWidth(1)
-                c.strokePath()
                 c.restoreGState()
             }
 
             let cx = item.contentX
             let cw = item.contentWidth
-            let vx = cx + (spec.gaugePct == nil ? 0 : spec.gaugeWidth + 6)
-            text(spec.label, labelFont, spec.labelColor, at: NSPoint(x: cx, y: bounds.minY + 1), maxWidth: cw)
-            if let pct = spec.gaugePct {
-                gauge(c, x: cx, y: bounds.minY + 18, pct: pct, width: spec.gaugeWidth, remaining: spec.remainingGauge)
+            if spec.singleLine {
+                let h = buttonFont.pointSize + 4
+                let y = item.rect.midY - h / 2 - 0.5
+                text(spec.value, buttonFont, spec.valueColor, at: NSPoint(x: cx, y: y), maxWidth: cw)
+            } else {
+                let vx = cx + (spec.gaugePct == nil ? 0 : spec.gaugeWidth + 6)
+                let labelY = spec.action != nil ? bounds.minY + 2 : bounds.minY + 1
+                let valueY = spec.action != nil ? bounds.minY + 13.5 : bounds.minY + 13
+                let gaugeY = spec.action != nil ? bounds.minY + 18.5 : bounds.minY + 18
+                text(spec.label, labelFont, spec.labelColor, at: NSPoint(x: cx, y: labelY), maxWidth: cw)
+                if let pct = spec.gaugePct {
+                    gauge(c, x: cx, y: gaugeY, pct: pct, width: spec.gaugeWidth, remaining: spec.remainingGauge)
+                }
+                text(spec.value, valueFont, spec.valueColor, at: NSPoint(x: vx, y: valueY), maxWidth: max(0, cw - (vx - cx)))
             }
-            text(spec.value, valueFont, spec.valueColor, at: NSPoint(x: vx, y: bounds.minY + 13), maxWidth: max(0, cw - (vx - cx)))
+        }
+    }
+
+    private static func formatEffortDisplay(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "": return "Default"
+        case "xhigh": return "XHigh"
+        case "medium": return "Med"
+        default: return lower.prefix(1).uppercased() + lower.dropFirst()
         }
     }
 
