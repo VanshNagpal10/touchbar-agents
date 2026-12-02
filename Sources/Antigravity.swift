@@ -51,10 +51,27 @@ final class AntigravityMonitor {
         var contextTokens: Int = 0
         var contextLimit: Int = 1_000_000
         var project: String = ""
+        var projectId: String = ""
         var cwd: String = ""
     }
 
+    private struct DbChatEntry {
+        let id: String
+        let title: String
+        let exactTitle: String
+        let project: String
+        let cwd: String
+        let projectId: String
+        let updatedAt: Double
+    }
+
     static let agyHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity")
+    private let homeDir: URL
+
+    init(homeDir: URL = AntigravityMonitor.agyHome) {
+        self.homeDir = homeDir
+    }
+
     private let lock = NSLock()
     private var lastHubCheck = 0.0
     private var cachedHub: HubConfig?
@@ -65,6 +82,8 @@ final class AntigravityMonitor {
     private var lastDbSignature = ""
     private var lastDbCheck = 0.0
     private(set) var conversations: [ConversationState] = []
+    private var cachedChatHistory: [DbChatEntry] = []
+    private var fallbackTitleCache: [String: String] = [:]
     private var transcriptOffsets: [String: UInt64] = [:]
     private var transcriptCache: [String: ConversationState] = [:]
     private var transcriptTails: [String: Data] = [:]
@@ -116,7 +135,7 @@ final class AntigravityMonitor {
     private func refreshHubIfNeeded(now: Double) {
         guard now - lastHubCheck >= 5.0 else { return }
         lastHubCheck = now
-        let daemonDir = Self.agyHome.appendingPathComponent("daemon")
+        let daemonDir = homeDir.appendingPathComponent("daemon")
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: daemonDir.path) else { return }
         let hubFiles = files.filter { $0.hasPrefix("hub_") && $0.hasSuffix(".json") }
         var best: (Date, HubConfig)?
@@ -279,12 +298,121 @@ final class AntigravityMonitor {
         }
     }
 
+    func recentChats(activeId: String?, limit: Int = 8) -> [RecentChat] {
+        let now = CACurrentMediaTime()
+        if cachedChatHistory.isEmpty || now - lastDbCheck >= 1.5 {
+            refreshConversationsIfNeeded(now: now)
+        }
+        let statusById = Dictionary(conversations.map { ($0.id, $0.status) }, uniquingKeysWith: { first, _ in first })
+        return cachedChatHistory.prefix(limit).map { item in
+            let state = statusById[item.id] ?? ""
+            return RecentChat(
+                id: item.id,
+                agent: .antigravity,
+                title: item.title,
+                exactMatchTitle: item.exactTitle,
+                project: item.project,
+                cwd: item.cwd,
+                projectId: item.projectId,
+                updatedAt: item.updatedAt,
+                liveState: state,
+                isCurrent: item.id == activeId
+            )
+        }
+    }
+
+    func openConversation(_ chat: RecentChat) {
+        focusApp()
+        if !chat.exactMatchTitle.isEmpty, Self.pressConversationRowAX(matchingTitle: chat.exactMatchTitle) {
+            return
+        }
+        if !chat.projectId.isEmpty {
+            var comps = URLComponents()
+            comps.scheme = "antigravity"
+            comps.host = "open"
+            comps.queryItems = [URLQueryItem(name: "project", value: chat.projectId)]
+            if let url = comps.url, NSWorkspace.shared.open(url) {
+                if !chat.exactMatchTitle.isEmpty && AXIsProcessTrusted() {
+                    let targetTitle = chat.exactMatchTitle
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
+                        _ = Self.pressConversationRowAX(matchingTitle: targetTitle)
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    private static func pressConversationRowAX(matchingTitle rawTitle: String) -> Bool {
+        guard AXIsProcessTrusted(),
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first else {
+            return false
+        }
+        let wanted = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !wanted.isEmpty else { return false }
+
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        var winsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let wins = winsRef as? [AXUIElement] else { return false }
+
+        let targetRoles: Set<String> = [
+            kAXButtonRole as String,
+            "AXLink",
+            kAXRowRole as String,
+            "AXTabButton",
+        ]
+        for win in wins {
+            if let match = findAXElement(in: win, matchingTitle: wanted, allowedRoles: targetRoles, depth: 0) {
+                AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                if AXUIElementPerformAction(match, kAXPressAction as CFString) == .success {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func findAXElement(
+        in el: AXUIElement,
+        matchingTitle wanted: String,
+        allowedRoles: Set<String>,
+        depth: Int
+    ) -> AXUIElement? {
+        guard depth < 16 else { return nil }
+        var roleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+        let role = roleRef as? String ?? ""
+        if allowedRoles.contains(role) {
+            for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+                var valRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, attr as CFString, &valRef) == .success,
+                   let str = (valRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !str.isEmpty,
+                   (str == wanted || str.hasPrefix(wanted + "\n") || str.hasPrefix(wanted + " ·")) {
+                    return el
+                }
+            }
+        }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else { return nil }
+        for child in children {
+            if let found = findAXElement(in: child, matchingTitle: wanted, allowedRoles: allowedRoles, depth: depth + 1) {
+                return found
+            }
+        }
+        return nil
+    }
+
     // MARK: - SQLite + Transcript Reading
 
     private func refreshConversationsIfNeeded(now: Double) {
         let fm = FileManager.default
-        let dbURL = Self.agyHome.appendingPathComponent("conversation_summaries.db")
-        let walURL = Self.agyHome.appendingPathComponent("conversation_summaries.db-wal")
+        let dbURL = homeDir.appendingPathComponent("conversation_summaries.db")
+        let walURL = homeDir.appendingPathComponent("conversation_summaries.db-wal")
         let mtimeStr: (String) -> String = { p in
             guard let attrs = try? fm.attributesOfItem(atPath: p) else { return "0" }
             let d = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
@@ -301,11 +429,11 @@ final class AntigravityMonitor {
         defer { sqlite3_close(db) }
 
         let sql = """
-        SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time
+        SELECT conversation_id, title, preview, project_id, status, not_fully_idle, workspace_uris, step_count, last_modified_time
         FROM conversation_summaries
         WHERE killed = 0
         ORDER BY last_modified_time DESC
-        LIMIT 8
+        LIMIT 14
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
@@ -313,6 +441,7 @@ final class AntigravityMonitor {
 
         let wallNow = Date().timeIntervalSince1970
         var list: [ConversationState] = []
+        var history: [DbChatEntry] = []
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             let str: (Int32) -> String = { idx in
@@ -322,21 +451,42 @@ final class AntigravityMonitor {
             let cid = str(0)
             guard !cid.isEmpty else { continue }
             let title = str(1)
-            let rawStatus = str(2)
-            let notIdle = sqlite3_column_int(stmt, 3) != 0
-            let urisJson = str(4)
-            let modEpoch = parseSqliteTimestamp(str(5)) ?? 0
+            let preview = str(2)
+            let projectId = str(3)
+            let rawStatus = str(4)
+            let notIdle = sqlite3_column_int(stmt, 5) != 0
+            let urisJson = str(6)
+            let stepCount = Int(sqlite3_column_int(stmt, 7))
+            let modEpoch = parseSqliteTimestamp(str(8)) ?? 0
 
-            // Only keep conversations active within the last 12 hours
+            let cwd = parseFirstWorkspacePath(urisJson) ?? ""
+            let project = cwd.isEmpty ? "" : (cwd as NSString).lastPathComponent
+
+            if !title.isEmpty || !preview.isEmpty || stepCount > 0 {
+                let rawDisplay = !title.isEmpty ? title : (!preview.isEmpty ? preview : cachedFallbackTitle(for: cid, stepCount: stepCount))
+                history.append(DbChatEntry(
+                    id: cid,
+                    title: RecentChat.cleanTitle(rawDisplay, fallback: "Recent Chat"),
+                    exactTitle: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    project: project,
+                    cwd: cwd,
+                    projectId: projectId,
+                    updatedAt: modEpoch,
+                    ))
+            }
+
+            // Only keep conversations active within the last 12 hours for live bar mood
             if modEpoch > 0 && wallNow - modEpoch > 12 * 3600 { continue }
+            guard list.count < 8 else { continue }
 
             var st = readTranscript(conversationId: cid)
             st.id = cid
             if st.title.isEmpty { st.title = title }
-            if let cwd = parseFirstWorkspacePath(urisJson) {
+            if !cwd.isEmpty {
                 st.cwd = cwd
-                st.project = (cwd as NSString).lastPathComponent
+                st.project = project
             }
+            st.projectId = projectId
 
             let isRunning = rawStatus.contains("RUNNING") || notIdle
             let isWaiting = rawStatus.contains("WAITING")
@@ -370,10 +520,37 @@ final class AntigravityMonitor {
             list.append(st)
         }
         conversations = list
+        cachedChatHistory = history
+    }
+
+    private func cachedFallbackTitle(for conversationId: String, stepCount: Int) -> String {
+        if let cached = fallbackTitleCache[conversationId] { return cached }
+        var derived = ""
+        let taskURL = homeDir.appendingPathComponent("brain/\(conversationId)/task.md")
+        if let fh = FileHandle(forReadingAtPath: taskURL.path) {
+            let chunk = fh.readData(ofLength: 512)
+            try? fh.close()
+            if let text = String(data: chunk, encoding: .utf8) {
+                for line in text.components(separatedBy: .newlines) {
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty { continue }
+                    let cleaned = trimmed.replacingOccurrences(of: #"^[#*\-\s]+"#, with: "", options: .regularExpression)
+                    if !cleaned.isEmpty {
+                        derived = cleaned
+                        break
+                    }
+                }
+            }
+        }
+        if derived.isEmpty {
+            derived = stepCount > 0 ? "Chat (\(stepCount) steps)" : "Recent Chat"
+        }
+        fallbackTitleCache[conversationId] = derived
+        return derived
     }
 
     private func readTranscript(conversationId: String) -> ConversationState {
-        let path = Self.agyHome
+        let path = homeDir
             .appendingPathComponent("brain/\(conversationId)/.system_generated/logs/transcript.jsonl").path
         var st = transcriptCache[conversationId] ?? ConversationState()
         guard let fh = FileHandle(forReadingAtPath: path) else { return st }

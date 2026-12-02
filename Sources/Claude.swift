@@ -33,6 +33,7 @@ final class ClaudeMonitor {
     static let statusDir = barDir.appendingPathComponent("status")
     static let cliSessionsDir = claudeHome.appendingPathComponent("sessions")
     static let defaultSettingsURL = claudeHome.appendingPathComponent("settings.json")
+    static let defaultHistoryURL = claudeHome.appendingPathComponent("history.jsonl")
     static let effortCycle = ["low", "medium", "high", "xhigh"]
     static let modelAliases: [(id: String, label: String)] = [
         ("opus", "Opus"),
@@ -40,17 +41,33 @@ final class ClaudeMonitor {
         ("haiku", "Haiku"),
     ]
 
+    private struct HistoryEntry {
+        let id: String
+        let title: String
+        let project: String
+        let cwd: String
+        let updatedAt: Double
+    }
+
     private let settingsURL: URL
+    private let historyURL: URL
     private(set) var sessions: [SessionState] = []
 
-    init(settingsURL: URL = ClaudeMonitor.defaultSettingsURL) {
+    init(
+        settingsURL: URL = ClaudeMonitor.defaultSettingsURL,
+        historyURL: URL = ClaudeMonitor.defaultHistoryURL
+    ) {
         self.settingsURL = settingsURL
+        self.historyURL = historyURL
     }
     private(set) var configuredModel = ""
     private(set) var configuredEffort = ""
     private(set) var settingsMTime: Date?
     private var lastPoll = 0.0
     private var lastSettingsCheck = 0.0
+    private var lastHistoryCheck = 0.0
+    private var historySignature = ""
+    private var cachedHistory: [HistoryEntry] = []
     private var optimisticModel: (value: String, until: Double)?
     private var optimisticEffort: (value: String, until: Double)?
     private var writeSeq = 0
@@ -478,6 +495,168 @@ final class ClaudeMonitor {
         openSession(prompt: prompt.isEmpty ? nil : prompt)
     }
 
+    func recentChats(activeId: String?, limit: Int = 8) -> [RecentChat] {
+        refreshHistoryIfNeeded()
+        var merged: [String: RecentChat] = [:]
+
+        for h in cachedHistory {
+            merged[h.id] = RecentChat(
+                id: h.id,
+                agent: .claude,
+                title: h.title,
+                exactMatchTitle: "",
+                project: h.project,
+                cwd: h.cwd,
+                projectId: "",
+                updatedAt: h.updatedAt,
+                liveState: "",
+                isCurrent: h.id == activeId
+            )
+        }
+
+        for s in sessions {
+            if Self.isInternalProbePath(s.cwd), !merged.isEmpty { continue }
+            let proj = s.project.isEmpty ? (s.cwd as NSString).lastPathComponent : s.project
+            let existing = merged[s.id]
+            let fallbackTitle = proj.isEmpty ? "Claude Session" : "\(proj) session"
+            let title = existing?.title ?? (s.toolDetail.isEmpty ? fallbackTitle : s.toolDetail)
+            merged[s.id] = RecentChat(
+                id: s.id,
+                agent: .claude,
+                title: title,
+                exactMatchTitle: "",
+                project: existing?.project.isEmpty == false ? existing!.project : proj,
+                cwd: existing?.cwd.isEmpty == false ? existing!.cwd : s.cwd,
+                projectId: "",
+                updatedAt: max(existing?.updatedAt ?? 0, s.updated),
+                liveState: s.state,
+                isCurrent: s.id == activeId
+            )
+        }
+
+        return merged.values
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(limit)
+            .map { $0 }
+    }
+
+    func openChat(_ chat: RecentChat) {
+        if chat.id.hasPrefix("local_") {
+            var comps = URLComponents()
+            comps.scheme = "claude"
+            comps.host = "code"
+            comps.path = "/continue"
+            comps.queryItems = [URLQueryItem(name: "session", value: chat.id)]
+            if let url = comps.url, NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+
+        if let live = sessions.first(where: { $0.id == chat.id }),
+           live.pids.contains(where: { kill($0, 0) == 0 }),
+           let app = focusTargetApp(for: chat.id) {
+            activateApplication(app)
+            return
+        }
+
+        let cmd = "claude --resume \(Self.shellSingleQuote(chat.id))"
+        launchInTerminal(cwd: chat.cwd, command: cmd, fallbackTarget: focusTargetApp(for: chat.id))
+    }
+
+    private func refreshHistoryIfNeeded(force: Bool = false) {
+        let now = CACurrentMediaTime()
+        guard force || now - lastHistoryCheck >= 1.5 else { return }
+        lastHistoryCheck = now
+
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: historyURL.path) else {
+            cachedHistory = []
+            historySignature = ""
+            return
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let sig = "\(Int(mtime)):\(size)"
+        guard force || sig != historySignature else { return }
+        historySignature = sig
+
+        guard let fh = FileHandle(forReadingAtPath: historyURL.path) else { return }
+        defer { try? fh.close() }
+        let maxRead: UInt64 = 262_144
+        let start = size > maxRead ? size - maxRead : 0
+        try? fh.seek(toOffset: start)
+        let data = fh.readDataToEndOfFile()
+        guard var text = String(data: data, encoding: .utf8) else { return }
+        if start > 0, let firstNL = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNL)...])
+        }
+
+        var grouped: [String: HistoryEntry] = [:]
+        var fallbackGrouped: [String: HistoryEntry] = [:]
+
+        for rawLine in text.split(separator: "\n") where !rawLine.isEmpty {
+            guard let lineData = rawLine.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                  let sid = obj["sessionId"] as? String, !sid.isEmpty else { continue }
+            let cwd = (obj["project"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let project = cwd.isEmpty ? "" : (cwd as NSString).lastPathComponent
+            let rawTs = (obj["timestamp"] as? NSNumber)?.doubleValue ?? 0
+            let updatedAt = rawTs > 1_000_000_000_000 ? rawTs / 1000.0 : rawTs
+            let display = RecentChat.cleanTitle(obj["display"] as? String ?? "", fallback: "")
+
+            let targetDict = Self.isInternalProbePath(cwd) ? fallbackGrouped : grouped
+            let prev = targetDict[sid]
+            let isInformative = Self.isInformativePrompt(display)
+            let bestTitle: String
+            if isInformative {
+                bestTitle = display
+            } else if let prevTitle = prev?.title, Self.isInformativePrompt(prevTitle) {
+                bestTitle = prevTitle
+            } else if !display.isEmpty {
+                bestTitle = display
+            } else if let prevTitle = prev?.title, !prevTitle.isEmpty {
+                bestTitle = prevTitle
+            } else {
+                bestTitle = project.isEmpty ? "Claude Session" : "\(project) session"
+            }
+
+            let entry = HistoryEntry(
+                id: sid,
+                title: bestTitle,
+                project: project,
+                cwd: cwd,
+                updatedAt: max(prev?.updatedAt ?? 0, updatedAt)
+            )
+            if Self.isInternalProbePath(cwd) {
+                fallbackGrouped[sid] = entry
+            } else {
+                grouped[sid] = entry
+            }
+        }
+
+        let source = grouped.isEmpty ? fallbackGrouped : grouped
+        cachedHistory = source.values.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private static func isInternalProbePath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasPrefix("/private/var/folders/")
+            || lower.hasPrefix("/tmp/")
+            || lower.contains("claude-probe")
+            || lower.contains("t3code-claude-title")
+    }
+
+    private static func isInformativePrompt(_ text: String) -> Bool {
+        guard text.count >= 3 else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == ".." || trimmed == "." { return false }
+        if trimmed.hasPrefix("/") && !trimmed.contains(" ") { return false }
+        return true
+    }
+
+    private static func shellSingleQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private func openSession(prompt: String?) {
         let target = focusTargetApp(for: nil)
         let cwd = sessions.max(by: { $0.updated < $1.updated })?.cwd ?? ""
@@ -498,22 +677,18 @@ final class ClaudeMonitor {
             if let url = comps.url, NSWorkspace.shared.open(url) {
                 return
             }
-            if #available(macOS 14.0, *) {
-                desktop.activate(options: [.activateAllWindows])
-            } else {
-                desktop.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
-            }
+            activateApplication(desktop)
             return
-        }
-        // Launch `claude` in Terminal (cd'd to the latest Claude project if available)
-        let shellSingleQuote: (String) -> String = { s in
-            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
         let claudeInvocation: String = {
             guard let prompt, !prompt.isEmpty else { return "claude" }
-            return "claude " + shellSingleQuote(prompt)
+            return "claude " + Self.shellSingleQuote(prompt)
         }()
-        let cmd = cwd.isEmpty ? claudeInvocation : "cd \(shellSingleQuote(cwd)) && \(claudeInvocation)"
+        launchInTerminal(cwd: cwd, command: claudeInvocation, fallbackTarget: target)
+    }
+
+    private func launchInTerminal(cwd: String, command: String, fallbackTarget: NSRunningApplication?) {
+        let cmd = cwd.isEmpty ? command : "cd \(Self.shellSingleQuote(cwd)) && \(command)"
         let script = """
         tell application "Terminal"
             activate
@@ -525,12 +700,16 @@ final class ClaudeMonitor {
             appleScript.executeAndReturnError(&err)
             if err == nil { return }
         }
-        if let target {
-            if #available(macOS 14.0, *) {
-                target.activate(options: [.activateAllWindows])
-            } else {
-                target.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
-            }
+        if let fallbackTarget {
+            activateApplication(fallbackTarget)
+        }
+    }
+
+    private func activateApplication(_ app: NSRunningApplication) {
+        if #available(macOS 14.0, *) {
+            app.activate(options: [.activateAllWindows])
+        } else {
+            app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
         }
     }
 

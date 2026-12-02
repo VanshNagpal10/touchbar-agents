@@ -605,8 +605,40 @@ final class PresetsBackButtonView: NSView {
     }
 }
 
-private final class FlippedDocumentView: NSView {
+final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
+}
+
+enum TouchBarStripScrollHelper {
+    static func configure(_ scrollView: NSScrollView, documentView: NSView) {
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.horizontalScrollElasticity = .allowed
+        scrollView.verticalScrollElasticity = .none
+        scrollView.allowedTouchTypes = .direct
+        scrollView.documentView = documentView
+        scrollView.wantsLayer = true
+    }
+
+    static func applyEdgeFadeMask(to scrollView: NSScrollView) {
+        guard scrollView.bounds.width > 24 else { return }
+        let mask = CAGradientLayer()
+        mask.frame = scrollView.bounds
+        mask.colors = [
+            CGColor(gray: 0, alpha: 0),
+            CGColor(gray: 0, alpha: 1),
+            CGColor(gray: 0, alpha: 1),
+            CGColor(gray: 0, alpha: 0),
+        ]
+        let leftEdge = 2.0 / Double(scrollView.bounds.width)
+        let rightEdge = 10.0 / Double(scrollView.bounds.width)
+        mask.locations = [0, NSNumber(value: leftEdge), NSNumber(value: 1.0 - rightEdge), 1]
+        mask.startPoint = CGPoint(x: 0, y: 0.5)
+        mask.endPoint = CGPoint(x: 1, y: 0.5)
+        scrollView.layer?.mask = mask
+    }
 }
 
 final class PresetsStripView: NSView {
@@ -623,16 +655,8 @@ final class PresetsStripView: NSView {
         addSubview(backButton)
         backButton.onBack = { [weak self] in self?.onBack?() }
 
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasHorizontalScroller = false
-        scrollView.hasVerticalScroller = false
-        scrollView.horizontalScrollElasticity = .allowed
-        scrollView.verticalScrollElasticity = .none
-        scrollView.allowedTouchTypes = .direct
-        scrollView.documentView = docView
+        TouchBarStripScrollHelper.configure(scrollView, documentView: docView)
         scrollView.frame = NSRect(x: 68, y: 0, width: max(0, frameRect.width - 68), height: frameRect.height)
-        scrollView.wantsLayer = true
         addSubview(scrollView)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -643,7 +667,7 @@ final class PresetsStripView: NSView {
         super.layout()
         backButton.frame = NSRect(x: 0, y: 2, width: 62, height: max(0, bounds.height - 4))
         scrollView.frame = NSRect(x: 68, y: 0, width: max(0, bounds.width - 68), height: bounds.height)
-        updateFadeMask()
+        TouchBarStripScrollHelper.applyEdgeFadeMask(to: scrollView)
     }
 
     func update(presets: [AgentPreset], resetScroll: Bool) {
@@ -667,23 +691,5 @@ final class PresetsStripView: NSView {
             scrollView.contentView.scroll(to: .zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
-    }
-
-    private func updateFadeMask() {
-        guard scrollView.bounds.width > 24 else { return }
-        let mask = CAGradientLayer()
-        mask.frame = scrollView.bounds
-        mask.colors = [
-            CGColor(gray: 0, alpha: 0),
-            CGColor(gray: 0, alpha: 1),
-            CGColor(gray: 0, alpha: 1),
-            CGColor(gray: 0, alpha: 0),
-        ]
-        let leftEdge = 2.0 / Double(scrollView.bounds.width)
-        let rightEdge = 10.0 / Double(scrollView.bounds.width)
-        mask.locations = [0, NSNumber(value: leftEdge), NSNumber(value: 1.0 - rightEdge), 1]
-        mask.startPoint = CGPoint(x: 0, y: 0.5)
-        mask.endPoint = CGPoint(x: 1, y: 0.5)
-        scrollView.layer?.mask = mask
     }
 }

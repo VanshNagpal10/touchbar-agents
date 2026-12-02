@@ -91,6 +91,7 @@ final class StatusModel {
     private var lastSqliteSignature = ""
     private var candidates: [String: RolloutCandidate] = [:]
     private var rolloutDetails: [String: (path: String, details: SessionDetails)] = [:]
+    private var cachedCodexHistory: [(id: String, title: String, project: String, cwd: String, updatedAt: Double)] = []
     private var preview: (mood: Mood, until: Double)?
     private var toast: (text: String, until: Double)?
     var onMoodChange: ((Mood) -> Void)?
@@ -405,6 +406,35 @@ final class StatusModel {
                         sqlite3_finalize(lstmt)
                     }
                 }
+            }
+
+            let hSql = """
+            SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), NULLIF(first_user_message, ''), preview, ''), cwd, updated_at
+            FROM threads
+            WHERE archived = 0 AND source NOT LIKE '%subagent%'
+            ORDER BY updated_at DESC
+            LIMIT 12
+            """
+            var hstmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, hSql, -1, &hstmt, nil) == SQLITE_OK, let hstmt {
+                var historyRows: [(id: String, title: String, project: String, cwd: String, updatedAt: Double)] = []
+                while sqlite3_step(hstmt) == SQLITE_ROW {
+                    let str: (Int32) -> String = { idx in
+                        guard let p = sqlite3_column_text(hstmt, idx) else { return "" }
+                        return String(cString: p)
+                    }
+                    let id = str(0)
+                    guard !id.isEmpty else { continue }
+                    let rawTitle = str(1)
+                    let cwd = str(2)
+                    let updatedAt = Double(sqlite3_column_int64(hstmt, 3))
+                    let project = cwd.isEmpty ? "" : (cwd as NSString).lastPathComponent
+                    let fallback = project.isEmpty ? "Codex Thread" : "\(project) thread"
+                    let title = RecentChat.cleanTitle(rawTitle, fallback: fallback)
+                    historyRows.append((id: id, title: title, project: project, cwd: cwd, updatedAt: updatedAt))
+                }
+                sqlite3_finalize(hstmt)
+                cachedCodexHistory = historyRows
             }
         }
 
@@ -1478,6 +1508,57 @@ final class StatusModel {
         PresetStore.shared.presets(for: activeAgent, activeSessionId: focusSession?.id)
     }
 
+    func recentChats(limit: Int = 8) -> [RecentChat] {
+        let activeSid = focusSession?.id
+        switch activeAgent {
+        case .antigravity:
+            return agy.recentChats(activeId: activeSid, limit: limit)
+        case .claude:
+            return claude.recentChats(activeId: activeSid, limit: limit)
+        case .codex:
+            if cachedCodexHistory.isEmpty {
+                refreshRolloutCandidatesIfNeeded(now: CACurrentMediaTime())
+            }
+            let liveById = Dictionary(codexSessions.map { ($0.id, $0) }, uniquingKeysWith: { a, b in a.updated >= b.updated ? a : b })
+            return cachedCodexHistory.prefix(limit).map { row in
+                let live = liveById[row.id]
+                let state = live?.state ?? ""
+                return RecentChat(
+                    id: row.id,
+                    agent: .codex,
+                    title: row.title,
+                    exactMatchTitle: "",
+                    project: row.project,
+                    cwd: row.cwd,
+                    projectId: "",
+                    updatedAt: max(row.updatedAt, live?.updated ?? 0),
+                    liveState: state,
+                    isCurrent: row.id == activeSid
+                )
+            }
+        }
+    }
+
+    func openChat(_ chat: RecentChat) {
+        switch chat.agent {
+        case .antigravity:
+            agy.openConversation(chat)
+        case .claude:
+            claude.openChat(chat)
+        case .codex:
+            var comps = URLComponents()
+            comps.scheme = "codex"
+            comps.host = "threads"
+            comps.path = "/\(chat.id)"
+            if let url = comps.url, NSWorkspace.shared.open(url) {
+                showToast("Opened \(chat.title)")
+                return
+            }
+            activateApp(for: .codex, sessionId: chat.id)
+        }
+        showToast("Opened \(chat.title)")
+    }
+
     func launchPreset(_ preset: AgentPreset) {
         if let rawURL = preset.deepLinkURL, !rawURL.isEmpty, let url = URL(string: rawURL) {
             if NSWorkspace.shared.open(url) {
@@ -1571,7 +1652,7 @@ final class StatusModel {
                 actions.append(SceneAction(id: "open_project", title: "Open \(proj.name)", style: .neutral, maxWidth: 104))
             }
             actions.append(SceneAction(id: "toggle_presets", title: "Presets", style: .neutral))
-            actions.append(SceneAction(id: "toggle_details", title: "Details", style: .neutral))
+            actions.append(SceneAction(id: "toggle_history", title: activeAgent == .codex ? "Threads" : "Chats", style: .neutral))
             return Scene(
                 mood: .idle,
                 t: t,
@@ -1703,10 +1784,14 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
     var showingQuotas = false
     var detailsUntil: Double = 0
     var presetsUntil: Double = 0
+    var historyUntil: Double = 0
     private var presetsStripAgent: AgentKind?
     private var presetsStrip: PresetsStripView?
+    private var historyStripAgent: AgentKind?
+    private var historyStrip: HistoryStripView?
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
     var showingPresets: Bool { !compact && CACurrentMediaTime() < presetsUntil }
+    var showingHistory: Bool { !compact && CACurrentMediaTime() < historyUntil }
 
     func toggleDetails() {
         if showingDetails {
@@ -1715,7 +1800,9 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
             showingQuotas = false
         } else {
             presetsUntil = 0
+            historyUntil = 0
             syncPresetsVisibility()
+            syncHistoryVisibility()
             showingModelPicker = false
             showingQuotas = false
             detailsUntil = CACurrentMediaTime() + 15
@@ -1730,9 +1817,11 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
     func openPresets(duration: Double = 20) {
         guard !compact else { return }
         detailsUntil = 0
+        historyUntil = 0
         showingModelPicker = false
         showingQuotas = false
         presetsUntil = CACurrentMediaTime() + duration
+        syncHistoryVisibility()
         syncPresetsVisibility(resetScroll: true)
         needsDisplay = true
     }
@@ -1747,12 +1836,36 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
         }
     }
 
-    func closeOverlays() {
+    func openHistory(duration: Double = 20) {
+        guard !compact else { return }
         detailsUntil = 0
         presetsUntil = 0
         showingModelPicker = false
         showingQuotas = false
+        historyUntil = CACurrentMediaTime() + duration
         syncPresetsVisibility()
+        syncHistoryVisibility(resetScroll: true)
+        needsDisplay = true
+    }
+
+    func toggleHistory() {
+        if showingHistory {
+            historyUntil = 0
+            syncHistoryVisibility()
+            needsDisplay = true
+        } else {
+            openHistory()
+        }
+    }
+
+    func closeOverlays() {
+        detailsUntil = 0
+        presetsUntil = 0
+        historyUntil = 0
+        showingModelPicker = false
+        showingQuotas = false
+        syncPresetsVisibility()
+        syncHistoryVisibility()
     }
 
     private func syncPresetsVisibility(resetScroll: Bool = false) {
@@ -1791,6 +1904,42 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
         }
     }
 
+    private func syncHistoryVisibility(resetScroll: Bool = false) {
+        guard !compact else { return }
+        if showingHistory {
+            let strip: HistoryStripView
+            if let existing = historyStrip {
+                strip = existing
+            } else {
+                let s = HistoryStripView(frame: NSRect(x: 54, y: 0, width: max(0, bounds.width - 54), height: bounds.height))
+                s.autoresizingMask = [.width, .height]
+                s.onBack = { [weak self] in
+                    self?.historyUntil = 0
+                    self?.syncHistoryVisibility()
+                    self?.needsDisplay = true
+                }
+                s.onSelectChat = { [weak self] chat in
+                    guard let self else { return }
+                    self.model.clearAttention()
+                    self.model.openChat(chat)
+                    self.historyUntil = 0
+                    self.syncHistoryVisibility()
+                    self.needsDisplay = true
+                }
+                addSubview(s)
+                historyStrip = s
+                strip = s
+            }
+            let agentChanged = (historyStripAgent != model.activeAgent)
+            historyStripAgent = model.activeAgent
+            strip.frame = NSRect(x: 54, y: 0, width: max(0, bounds.width - 54), height: bounds.height)
+            strip.isHidden = false
+            strip.update(chats: model.recentChats(limit: 8), agent: model.activeAgent, resetScroll: resetScroll || agentChanged)
+        } else if let strip = historyStrip, !strip.isHidden {
+            strip.isHidden = true
+        }
+    }
+
     init(model: StatusModel, compact: Bool) {
         self.model = model
         self.compact = compact
@@ -1814,7 +1963,7 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
 
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
-        if showingPresets, let touch = event.touches(matching: .began, in: self).first {
+        if (showingPresets || showingHistory), let touch = event.touches(matching: .began, in: self).first {
             if touch.location(in: self).x >= 50 { return false }
         }
         return true
@@ -1823,7 +1972,7 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
     override func touchesBegan(with event: NSEvent) {
         if !compact, let touch = event.touches(matching: .began, in: self).first {
             let pt = touch.location(in: self)
-            if showingPresets {
+            if showingPresets || showingHistory {
                 super.touchesBegan(with: event)
                 return
             }
@@ -1866,7 +2015,7 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
     @objc private func tapped(_ g: NSClickGestureRecognizer) {
         if swallowTap { swallowTap = false; return }
         let pt = g.location(in: self)
-        if !compact && showingPresets {
+        if !compact && (showingPresets || showingHistory) {
             if pt.x < 50 { onTap?() }
             return
         }
@@ -1942,8 +2091,10 @@ final class MascotView: NSView, NSGestureRecognizerDelegate {
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if presetsUntil > 0 && !showingPresets { presetsUntil = 0 }
+        if historyUntil > 0 && !showingHistory { historyUntil = 0 }
         syncPresetsVisibility()
-        if showingPresets {
+        syncHistoryVisibility()
+        if showingPresets || showingHistory {
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
             return
         }
@@ -2067,6 +2218,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
                 self.model.openLastProject()
             case "toggle_presets":
                 self.fullView.togglePresets()
+            case "toggle_history":
+                self.fullView.toggleHistory()
             case "toggle_details":
                 self.fullView.toggleDetails()
             default:
@@ -2091,6 +2244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             guard let self else { return }
             if m == .working || m == .waiting {
                 self.fullView.presetsUntil = 0
+                self.fullView.historyUntil = 0
             }
             guard !self.steppedAside else { return }
             if self.keepShowing || (self.autoShow && m != .idle) { self.showBar() }
@@ -2133,6 +2287,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         fullView.openPresets()
     }
 
+    @objc func showHistoryBar() {
+        showBar()
+        fullView.openHistory()
+    }
+
     @objc func editCustomPresets() {
         PresetStore.shared.openCustomPresetsFile()
     }
@@ -2164,6 +2323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         menu.addItem(withTitle: "Show on Touch Bar", action: #selector(showBar), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Show Session Details (15s)", action: #selector(showDetailsBar), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Show Presets & Workflows (20s)", action: #selector(showPresetsBar), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Switch Chat / Thread (20s)", action: #selector(showHistoryBar), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Edit Custom Presets…", action: #selector(editCustomPresets), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Hide from Touch Bar", action: #selector(hideBar), keyEquivalent: "").target = self
         keepItem.action = #selector(toggleKeep(_:))
