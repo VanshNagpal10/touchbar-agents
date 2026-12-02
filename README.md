@@ -37,7 +37,7 @@ TouchBar Agents tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, **Antig
   - **`+ New`** — Opens a fresh Codex thread (`codex://threads/new`), a new Antigravity conversation (`antigravity://open`), or launches a new Claude Code session.
   - **`Open <project>`** — Opens your last active project folder in your configured editor from `~/.codex/config.toml` (VS Code, Cursor, Xcode, Zed) or Finder.
   - **`Presets`** — Opens a native scrollable Touch Bar strip (`NSScrollView`) of one-tap slash commands, agent skills, and custom presets.
-  - **`Details`** — Toggles Session Details.
+  - **`Chats`** / **`Threads`** — Opens a scrollable Chat / Thread Switcher displaying your recent conversations across projects.
 - **Attention Pulse When Unfocused:** If you're working in Chrome, Xcode, or another app while a background agent finishes or hits a permission prompt, the entire Touch Bar gently pulses until you tap it or switch back:
   - **Red pulse (`Needs you`)** — Alerts you immediately when an agent needs approval or input:
 
@@ -52,7 +52,7 @@ TouchBar Agents tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, **Antig
   - Configurable right from the menu bar → **Alerts** (**Sound Chime**, **Notification Banner**, **Chime on Done!**, **Chime on Needs you**, and **Chime Sound** picker: `Auto`, `Glass`, `Tink`, `Pop`, `Ping`, `Purr`, `Submarine`), persisted in `UserDefaults`. Clicking a notification banner jumps straight to that agent session.
 - **Tap, Hold & Interactive Session Details:**
   - **Tap** the pet or status area to jump straight back to the app hosting your active session (Codex Desktop, Antigravity, Terminal, iTerm2, Ghostty, Warp, VS Code, Cursor, etc.).
-  - **Tap & hold** the pet — or tap **`Details`** / click menu bar icon → **Show Session Details (15s)** — to view live session metrics:
+  - **Tap & hold** the pet or Touch Bar (or click menu bar icon → **Show Session Details (15s)**) to view live session metrics:
     - **Model & reasoning effort** (interactive pill for quick-toggling effort or viewing model quotas)
     - **Context window usage** (`used / limit` + color gauge)
     - **Plan rate limits & quotas** (`5 HOURS`, `WEEK`, `MONTH` or model quota + credits with reset countdowns & gauges)
@@ -60,11 +60,15 @@ TouchBar Agents tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, **Antig
   - **Model Switcher & Reasoning Effort Quick-Toggle (`Low` / `Med` / `High` / `XHigh`):**
     - **Codex:** Tap the **`MODEL ▾`** button inside Session Details to open an inline Touch Bar model picker showing all models available on your account (`model/list` & `~/.codex/models_cache.json`, e.g. `GPT-6-Luna`, `GPT-5.6-Terra`, `GPT-5.6-Luna`) and switch `model` in `~/.codex/config.toml` via `codex app-server` (`config/batchWrite`), or tap **`EFFORT ↻`** to cycle `model_reasoning_effort` (`low` → `medium` → `high` → `xhigh`) with immediate inline feedback (`SAVED ✓`).
     - **Claude Code:** Tap **`MODEL ▾`** inside Session Details to pick between `Opus`, `Sonnet`, and `Haiku` (or custom configured models) in `~/.claude/settings.json`, or tap **`EFFORT ↻`** to cycle `effortLevel` (`low` / `medium` / `high` / `xhigh`) atomically with synced transcript and statusline state.
-  - **Preset Commands & Slash Workflows Strip:** Tap **`Presets`** on Idle (or choose **Show Presets & Workflows (20s)** from the menu bar) to swipe through scrollable Apple-style Touch Bar pills tailored to the active agent (with **Done** or mascot tap to return):
+  - **Preset Commands & Slash Workflows Strip:** Tap **`Presets`** on Idle (or choose **Show Presets & Workflows (20s)** from the menu bar) to swipe through scrollable Apple-style Touch Bar pills tailored to the active agent (with **`‹ Back`** or mascot tap to return):
     - **Antigravity:** Launches `antigravity://open?prompt=...` pre-filled with built-in slash commands (`/plan`, `/boost`, `/grill-me`, `/goal`, `/teamwork`, `/browser`, `/schedule`, `/compact`), quick prompts (`Review Changes`, `Fix Tests`), and skills discovered from `~/.gemini/antigravity/builtin/skills/` and `~/.gemini/config/plugins/`.
     - **Codex:** Opens instant code review (`codex://threads/<id>?view=review` when a thread ID is active), pre-filled new threads (`codex://threads/new?prompt=...&path=...`), Skills (`codex://skills`), and `.system` skills from `~/.codex/skills/.system/` (`$review-agent`, `$skill-creator`, `$skill-installer`, `$openai-docs`, `$imagegen`).
     - **Claude Code:** Launches `claude://code/new?prompt=...&folder=...` in Claude Desktop or opens Terminal in your active workspace running `claude` with `/plan`, `/review`, `/compact`, `/init`, `/doctor`, plus commands/skills discovered from `~/.claude/commands/`, `~/.claude/skills/`, and installed plugins.
     - **Custom Presets:** Add or edit your own presets in `~/.config/touchbar-agents/presets.json` (`"presets": [{ "title", "prompt", "url", "agent" }]`, accessible via menu bar **Edit Custom Presets…**).
+  - **Interactive Chat / Thread Switcher (`Chats` / `Threads`):** Tap **`Chats`** (Antigravity / Claude) or **`Threads`** (Codex) on Idle — or choose **Switch Chat / Thread (20s)** from the menu bar — to expand your most recent sessions with project badge, relative time, live status dot, and title (`portfolio`, `touchbar-codex`, `touchbar-agents`, etc.):
+    - **Antigravity:** Lists recent conversations from `~/.gemini/antigravity/conversation_summaries.db` and jumps directly to the selected chat or project workspace (`antigravity://open?project=...`, plus direct row selection when Accessibility is enabled).
+    - **Codex:** Lists recent non-archived threads from `~/.codex/state_5.sqlite` and jumps straight to any thread via `codex://threads/<id>`.
+    - **Claude Code:** Lists recent sessions from `~/.claude/history.jsonl` and live sessions, activating active Desktop/terminal sessions or resuming past CLI conversations with `claude --resume <id>`.
   - **Antigravity Live Multi-Model Quotas:**
     - Tap the **`MODEL`** or **`QUOTA`** pill inside Antigravity Session Details to open an inline Touch Bar view showing live remaining quota `%`, color-coded gauges, active-model indicator (`•`), and reset timers across all models from `GetUserStatus` (e.g., `Gemini 4 Hydrogen`, `Gemini 4 Carbon`, `Gemini 4 Neon`, `Claude Opus 5.5`, `Claude Sonnet 5.5`).
     - Tap **`‹ Back`** to return to Session Details, tap the mascot on the left (`pt.x < 50`) to jump to Antigravity, or tap elsewhere on the details strip (`pt.x >= 50`) to close back to the main bar.
@@ -150,7 +154,7 @@ To start TouchBar Agents automatically at login:
 
 - **Start it:** `open "build/TouchBar Agents.app"`
 - **After editing code:** `./build.sh`, then quit from the menu bar icon and open again (or run `./install.sh`)
-- **Configure alerts, agent, pet, presets, or preview animations:** menu bar icon → **Alerts** / **Agent** / **Pet** / **Show Presets & Workflows (20s)** / **Edit Custom Presets…** / **Preview animation**
+- **Configure alerts, agent, pet, presets, chats, or preview animations:** menu bar icon → **Alerts** / **Agent** / **Pet** / **Show Presets & Workflows (20s)** / **Switch Chat / Thread (20s)** / **Edit Custom Presets…** / **Preview animation**
 - **Hide / Quit:** menu bar icon → **Hide from Touch Bar** / **Quit TouchBar Agents**
 
 ---
