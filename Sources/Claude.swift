@@ -32,9 +32,23 @@ final class ClaudeMonitor {
     static let metaDir = barDir.appendingPathComponent("meta")
     static let statusDir = barDir.appendingPathComponent("status")
     static let cliSessionsDir = claudeHome.appendingPathComponent("sessions")
+    static let defaultSettingsURL = claudeHome.appendingPathComponent("settings.json")
+    static let effortCycle = ["low", "medium", "high", "xhigh"]
 
+    private let settingsURL: URL
     private(set) var sessions: [SessionState] = []
+
+    init(settingsURL: URL = ClaudeMonitor.defaultSettingsURL) {
+        self.settingsURL = settingsURL
+    }
+    private(set) var configuredModel = ""
+    private(set) var configuredEffort = ""
+    private(set) var settingsMTime: Date?
     private var lastPoll = 0.0
+    private var lastSettingsCheck = 0.0
+    private var optimisticEffort: (value: String, until: Double)?
+    private var writeSeq = 0
+    private let settingsQueue = DispatchQueue(label: "com.touchbaragents.claude-settings")
     private var transcriptOffsets: [String: UInt64] = [:]
     private var transcriptTails: [String: Data] = [:]
     private var transcriptCache: [String: TranscriptInfo] = [:]
@@ -64,6 +78,8 @@ final class ClaudeMonitor {
         let now = CACurrentMediaTime()
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
+
+        refreshSettingsIfNeeded(now: now)
 
         let fm = FileManager.default
         let wallNow = Date().timeIntervalSince1970
@@ -158,7 +174,89 @@ final class ClaudeMonitor {
             st.diffAdded = info.diffAdded
             st.diffRemoved = info.diffRemoved
         }
-        st.limits = readStatusLimits(sessionId: st.id, lastReply: st.lastReply, model: st.model)
+        let statusMeta = readStatusMeta(sessionId: st.id, lastReply: st.lastReply, model: st.model)
+        if st.model.isEmpty, !statusMeta.model.isEmpty { st.model = statusMeta.model }
+        if st.effort.isEmpty, !statusMeta.effort.isEmpty { st.effort = statusMeta.effort }
+        st.limits = statusMeta.limits
+    }
+
+    func refreshSettingsIfNeeded(now: Double = CACurrentMediaTime(), force: Bool = false) {
+        guard force || now - lastSettingsCheck >= 1.0 else { return }
+        lastSettingsCheck = now
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: settingsURL.path))?[.modificationDate] as? Date
+        guard force || mtime != settingsMTime else { return }
+        settingsMTime = mtime
+        guard let data = try? Data(contentsOf: settingsURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        configuredModel = (obj["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        configuredEffort = (obj["effortLevel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func effectiveModelAndEffort(for session: SessionState?) -> (model: String, effort: String) {
+        refreshSettingsIfNeeded(now: CACurrentMediaTime())
+        let rawModel = (session?.model.isEmpty == false) ? session!.model : configuredModel
+        let model = rawModel.isEmpty ? "" : Self.prettyModel(rawModel)
+
+        let effort: String
+        if let opt = optimisticEffort, CACurrentMediaTime() < opt.until {
+            effort = opt.value
+        } else if let mtime = settingsMTime, !configuredEffort.isEmpty,
+                  session?.lastReply == nil || mtime >= session!.lastReply! {
+            effort = configuredEffort
+        } else if let se = session?.effort, !se.isEmpty {
+            effort = se
+        } else {
+            effort = configuredEffort
+        }
+        return (model, effort)
+    }
+
+    func cycleEffort(currentEffort: String, completion: @escaping (Result<String, Error>) -> Void) {
+        refreshSettingsIfNeeded(now: CACurrentMediaTime(), force: true)
+        let cur = (!currentEffort.isEmpty ? currentEffort : configuredEffort).lowercased()
+        let next: String
+        if let idx = Self.effortCycle.firstIndex(of: cur) {
+            next = Self.effortCycle[(idx + 1) % Self.effortCycle.count]
+        } else {
+            next = cur == "low" ? "medium" : "low"
+        }
+
+        optimisticEffort = (next, CACurrentMediaTime() + 6.0)
+        writeSeq += 1
+        let seq = writeSeq
+        let url = settingsURL
+
+        settingsQueue.async { [weak self] in
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                var obj: [String: Any] = [:]
+                if fm.fileExists(atPath: url.path) {
+                    let existing = try Data(contentsOf: url)
+                    guard let parsed = try JSONSerialization.jsonObject(with: existing) as? [String: Any] else {
+                        throw NSError(domain: "ClaudeSettings", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid settings.json"])
+                    }
+                    obj = parsed
+                }
+                obj["effortLevel"] = next
+                var outData = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+                outData.append(0x0A)
+                try outData.write(to: url, options: .atomic)
+                DispatchQueue.main.async {
+                    guard let self, seq == self.writeSeq else { return }
+                    self.optimisticEffort = nil
+                    self.refreshSettingsIfNeeded(now: CACurrentMediaTime(), force: true)
+                    completion(.success(next))
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self, seq == self.writeSeq else { return }
+                    self.optimisticEffort = nil
+                    self.refreshSettingsIfNeeded(now: CACurrentMediaTime(), force: true)
+                    completion(.failure(error))
+                }
+            }
+        }
     }
 
     private static func defaultTranscriptPath(cwd: String, sessionId: String) -> String {
@@ -208,10 +306,12 @@ final class ClaudeMonitor {
             }
             return
         }
+        if let eff = (obj["perTurnEffort"] as? String) ?? (obj["effort"] as? String), !eff.isEmpty {
+            info.effort = eff
+        }
         guard type == "assistant", let msg = obj["message"] as? [String: Any],
               let model = msg["model"] as? String, model != "<synthetic>" else { return }
         info.model = model
-        info.effort = obj["effort"] as? String ?? info.effort
         if let ts = obj["timestamp"] as? String {
             info.lastReply = isoFrac.date(from: ts) ?? isoPlain.date(from: ts)
         }
@@ -250,18 +350,35 @@ final class ClaudeMonitor {
         }
     }
 
-    private func readStatusLimits(sessionId: String, lastReply: Date?, model: String) -> Limits {
+    private func readStatusMeta(sessionId: String, lastReply: Date?, model: String) -> (limits: Limits, model: String, effort: String) {
         var l = Limits()
+        var statusModel = ""
+        var statusEffort = ""
         let url = Self.statusDir.appendingPathComponent("\(sessionId).json")
-        guard let reply = lastReply,
-              let saved = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
-              saved > reply.addingTimeInterval(-10),
+        guard let saved = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
               let data = try? Data(contentsOf: url),
-              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return l }
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (l, statusModel, statusEffort) }
 
+        if let mObj = o["model"] as? [String: Any] {
+            statusModel = (mObj["display_name"] as? String) ?? (mObj["id"] as? String) ?? ""
+        } else if let mStr = o["model"] as? String {
+            statusModel = mStr
+        }
+        if let eObj = o["effort"] as? [String: Any], let lvl = eObj["level"] as? String {
+            statusEffort = lvl
+        } else if let eStr = o["effort"] as? String {
+            statusEffort = eStr
+        }
+
+        guard let reply = lastReply, saved > reply.addingTimeInterval(-10) else {
+            return (l, statusModel, statusEffort)
+        }
+
+        let effectiveModel = model.isEmpty ? statusModel : model
         if let w = o["context_window"] as? [String: Any], !(w["current_usage"] is NSNull),
            let id = (o["model"] as? [String: Any])?["id"] as? String,
-           Self.baseModel(id) == Self.baseModel(model) {
+           !effectiveModel.isEmpty,
+           Self.baseModel(id) == Self.baseModel(effectiveModel) {
             l.contextLimit = (w["context_window_size"] as? Int).flatMap { $0 > 0 ? $0 : nil }
         }
         if saved >= reply, Date().timeIntervalSince(reply) <= Limits.freshFor,
@@ -276,7 +393,7 @@ final class ClaudeMonitor {
             l.primary = parseWin("five_hour", label: "5 HOURS")
             l.secondary = parseWin("seven_day", label: "WEEK")
         }
-        return l
+        return (l, statusModel, statusEffort)
     }
 
     func focusTargetApp(for sessionId: String?) -> NSRunningApplication? {
@@ -370,6 +487,9 @@ final class ClaudeMonitor {
             guard let family = parts.first(where: { !isNum($0) }) else { return id }
             let ver = parts.filter { isNum($0) && $0.count <= 3 }.joined(separator: ".")
             return family.prefix(1).uppercased() + family.dropFirst() + (ver.isEmpty ? "" : " " + ver)
+        }
+        if id.lowercased().hasPrefix("glm-") {
+            return "GLM " + id.dropFirst(4)
         }
         return ModelCatalog.formatSlug(id)
     }

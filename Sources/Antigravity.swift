@@ -11,18 +11,28 @@ final class AntigravityMonitor {
         let csrfToken: String
     }
 
-    struct QuotaInfo {
+    struct QuotaInfo: Equatable {
         var remainingFraction: Double = 1.0
         var resetTime: Double = 0
     }
 
-    struct UserQuotaSnapshot {
+    struct ModelQuota: Equatable {
+        var id: String
+        var label: String
+        var remainingFraction: Double
+        var resetTime: Double
+        var isAvailable: Bool
+        var tagTitle: String
+    }
+
+    struct UserQuotaSnapshot: Equatable {
         var planName: String = ""
         var promptCredits: Int = 0
         var monthlyPromptCredits: Int = 0
         var flowCredits: Int = 0
         var monthlyFlowCredits: Int = 0
         var modelQuotas: [String: QuotaInfo] = [:] // keyed by normalized label
+        var orderedModels: [ModelQuota] = []
     }
 
     struct ConversationState {
@@ -72,10 +82,26 @@ final class AntigravityMonitor {
         return f
     }()
 
+    private let rpcSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 3.0
+        return URLSession(configuration: cfg)
+    }()
+
     func currentQuota() -> UserQuotaSnapshot {
         lock.lock()
         defer { lock.unlock() }
         return quotaSnapshot
+    }
+
+    func refreshQuotaNow(minAge: Double = 2.0) {
+        let now = CACurrentMediaTime()
+        if cachedHub == nil {
+            lastHubCheck = 0
+            refreshHubIfNeeded(now: now)
+        }
+        fetchQuotaIfNeeded(now: now, minInterval: minAge)
     }
 
     func tick() {
@@ -110,13 +136,23 @@ final class AntigravityMonitor {
         cachedHub = best?.1
     }
 
-    private func fetchQuotaIfNeeded(now: Double) {
-        guard let hub = cachedHub, !quotaInFlight, now - lastQuotaFetch >= 15.0 else { return }
+    private func fetchQuotaIfNeeded(now: Double, minInterval: Double = 15.0) {
+        guard let hub = cachedHub else { return }
+        lock.lock()
+        let inFlight = quotaInFlight
+        let elapsed = now - lastQuotaFetch
+        if inFlight || elapsed < minInterval {
+            lock.unlock()
+            return
+        }
         lastQuotaFetch = now
         quotaInFlight = true
+        lock.unlock()
 
         guard let url = URL(string: "http://127.0.0.1:\(hub.port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
+            lock.lock()
             quotaInFlight = false
+            lock.unlock()
             return
         }
         var req = URLRequest(url: url)
@@ -127,7 +163,7 @@ final class AntigravityMonitor {
         req.setValue(hub.csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
         req.httpBody = Data("{}".utf8)
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        rpcSession.dataTask(with: req) { [weak self] data, _, _ in
             guard let self else { return }
             defer {
                 self.lock.lock()
@@ -150,14 +186,63 @@ final class AntigravityMonitor {
             }
             if let mcd = us["cascadeModelConfigData"] as? [String: Any],
                let models = mcd["clientModelConfigs"] as? [[String: Any]] {
-                for m in models {
-                    guard let label = m["label"] as? String, !label.isEmpty else { continue }
-                    if let qi = m["quotaInfo"] as? [String: Any],
-                       let rem = (qi["remainingFraction"] as? NSNumber)?.doubleValue {
-                        let resetEpoch = (qi["resetTime"] as? String).flatMap { self.parseDate($0)?.timeIntervalSince1970 } ?? 0
-                        snap.modelQuotas[label.lowercased()] = QuotaInfo(remainingFraction: rem, resetTime: resetEpoch)
+                var groupNames: [String: String] = [:]
+                if let grouped = mcd["groupedModels"] as? [String: [String: Any]] {
+                    for (gk, gObj) in grouped {
+                        if let dn = gObj["displayName"] as? String, !dn.isEmpty {
+                            groupNames[gk] = dn
+                        }
                     }
                 }
+
+                var availableModels: [ModelQuota] = []
+                var unavailableModels: [ModelQuota] = []
+
+                for m in models {
+                    guard let label = (m["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !label.isEmpty else { continue }
+                    let modelId = (m["modelId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let disabled = (m["disabled"] as? Bool) ?? false
+                    let tagTitle = (m["tagTitle"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let qi = m["quotaInfo"] as? [String: Any]
+                    let remNum = qi?["remainingFraction"] as? NSNumber
+                    let resetEpoch = (qi?["resetTime"] as? String).flatMap { self.parseDate($0)?.timeIntervalSince1970 } ?? 0
+                    let hasQuota = !disabled && (remNum != nil || resetEpoch > 0)
+                    let rem = hasQuota ? max(0.0, min(1.0, remNum?.doubleValue ?? 0.0)) : 0.0
+
+                    let groupedDisplay = groupNames.first(where: { modelId == $0.key || modelId.hasPrefix($0.key + "-") })?.value
+                    let baseLabel = groupedDisplay ?? Self.baseModelLabel(label)
+                    let baseKey = baseLabel.lowercased()
+
+                    if hasQuota {
+                        let qInfo = QuotaInfo(remainingFraction: rem, resetTime: resetEpoch)
+                        snap.modelQuotas[label.lowercased()] = qInfo
+                        if snap.modelQuotas[baseKey] == nil { snap.modelQuotas[baseKey] = qInfo }
+                        if !modelId.isEmpty { snap.modelQuotas[modelId.lowercased()] = qInfo }
+                    }
+
+                    let candidateList = hasQuota ? availableModels : unavailableModels
+                    let isDuplicateSamePool = candidateList.contains {
+                        $0.id == baseKey &&
+                        $0.isAvailable == hasQuota &&
+                        abs($0.remainingFraction - rem) < 0.001 &&
+                        abs($0.resetTime - resetEpoch) < 2.0
+                    }
+                    if !isDuplicateSamePool {
+                        let alreadyHasBase = candidateList.contains { $0.id == baseKey }
+                        let display = alreadyHasBase ? label : baseLabel
+                        let item = ModelQuota(
+                            id: alreadyHasBase ? label.lowercased() : baseKey,
+                            label: display,
+                            remainingFraction: rem,
+                            resetTime: resetEpoch,
+                            isAvailable: hasQuota,
+                            tagTitle: tagTitle
+                        )
+                        if hasQuota { availableModels.append(item) } else { unavailableModels.append(item) }
+                    }
+                }
+                snap.orderedModels = availableModels + unavailableModels
             }
             self.lock.lock()
             self.quotaSnapshot = snap
@@ -425,13 +510,39 @@ final class AntigravityMonitor {
         return url.path
     }
 
+    static func baseModelLabel(_ label: String) -> String {
+        let suffixes = [" (low)", " (medium)", " (high)", " (xhigh)", " (extra high)", " (minimal)", " (max)"]
+        let lower = label.lowercased()
+        for suf in suffixes where lower.hasSuffix(suf) {
+            return String(label.dropLast(suf.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return label
+    }
+
+    static func quotaForModel(slug: String, label: String, in snap: UserQuotaSnapshot) -> QuotaInfo? {
+        let keys = [
+            label.lowercased(),
+            baseModelLabel(label).lowercased(),
+            slug.lowercased(),
+        ]
+        for k in keys where !k.isEmpty {
+            if let q = snap.modelQuotas[k] { return q }
+        }
+        return snap.modelQuotas.values.first
+    }
+
     static func formatModelSlug(_ slug: String) -> String {
+        if slug.hasPrefix("claude-") {
+            let pretty = ClaudeMonitor.prettyModel(slug)
+            return pretty.hasPrefix("Claude") ? pretty : "Claude \(pretty)"
+        }
         let parts = slug.split(separator: "-").map(String.init)
         guard !parts.isEmpty else { return slug }
         if parts.count >= 4 && parts[0] == "gemini" {
             let ver = parts[1]
             let family = parts[2].prefix(1).uppercased() + parts[2].dropFirst()
-            let tier = parts[3].prefix(1).uppercased() + parts[3].dropFirst()
+            let rawTier = parts[3].lowercased()
+            let tier = rawTier == "xhigh" ? "XHigh" : (parts[3].prefix(1).uppercased() + parts[3].dropFirst())
             return "Gemini \(ver) \(family) (\(tier))"
         }
         return parts.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
