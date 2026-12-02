@@ -34,9 +34,17 @@ Touchbar Codex tracks **Codex Desktop (`ChatGPT.app`)**, **Codex CLI**, and **An
 
 - **Approve / Deny from the Touch Bar:** When Codex requests tool or command approval, tap **`✓ Allow`** or **`✕ Deny`** directly on the Touch Bar (resolves Codex CLI `PermissionRequest` hooks in place without switching windows, or focuses Codex Desktop / clicks the approval prompt when Accessibility is enabled), or tap **`Open`** to inspect it in the app.
 - **Quick Actions on Idle:**
-  - **`+ New`** — Opens a fresh Codex thread (`codex://threads/new`).
+  - **`+ New`** — Opens a fresh Codex thread (`codex://threads/new`) or a new Antigravity conversation (`antigravity://open`).
   - **`Open <project>`** — Opens your last active project folder in your configured editor from `~/.codex/config.toml` (VS Code, Cursor, Xcode, Zed) or Finder.
   - **`Details`** — Toggles Session Details.
+- **Attention Pulse When Unfocused:** If you're working in Chrome, Xcode, or another app while a background agent finishes or hits a permission prompt, the entire Touch Bar gently pulses until you tap it or switch back:
+  - **Red pulse (`Needs you`)** — Alerts you immediately when an agent needs approval or input:
+
+    ![Red attention pulse on waiting](assets/pulse-waiting.png)
+
+  - **Green pulse (`Done!`)** — Celebrates when a background task finishes:
+
+    ![Green attention pulse on done](assets/pulse-done.png)
 - **Tap & Hold:**
   - **Tap** the pet or status area to jump straight back to the app hosting your active Codex session (Codex Desktop, Terminal, iTerm2, VS Code, Cursor, etc.).
   - **Tap & hold** the pet — or click the menu bar icon → **Show Session Details (15s)** — to view live session metrics:
@@ -72,7 +80,7 @@ Touchbar Codex now includes first-class **Antigravity** support with automatic a
 - **Live Usage, Quota & Tool Details:**
   - Live tool targets (`Editing Mascot.swift`, `Running ...`) and `+lines / -lines` diff counts from Antigravity transcripts
   - **Model & Plan** (e.g. `Gemini 4 Hydrogen`, `Pro`), **Context Window** (`used / 1M`), **Model Quota % + reset countdown**, and **Prompt / Flow Credits** polled directly from Antigravity's local Language Server
-  - **`+ New`** starts a new Antigravity conversation, **`Open <project>`** opens your active Antigravity workspace, and tapping the bot jumps straight back to Antigravity.
+  - **`+ New`** opens the New Conversation composer in Antigravity (`antigravity://open`), **`Open <project>`** opens your active Antigravity workspace, and tapping the bot jumps straight back to Antigravity.
 
 ---
 
