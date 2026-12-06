@@ -1350,11 +1350,22 @@ final class StatusModel {
             preview = nil
             lastPoll = 0
             tick()
-            showToast(action == "allow" ? "Allowed (preview)" : action == "deny" ? "Denied (preview)" : "Opened Codex")
+            showToast(action == "allow" ? "Allowed (preview)" : action == "deny" ? "Denied (preview)" : "Opened App")
             return
         }
 
         let targetSession = waiting.sorted(by: { $0.updated > $1.updated }).first ?? focusSession
+
+        if activeAgent == .antigravity {
+            agy.respondToInteraction(action: action, conversationId: targetSession?.id) { [weak self] _, toast in
+                guard let self else { return }
+                self.showToast(toast)
+                self.lastPoll = 0
+                self.tick()
+            }
+            return
+        }
+
         let barBase = activeAgent == .claude ? ClaudeMonitor.barDir : Self.dir.deletingLastPathComponent()
         let pendingDir = barBase.appendingPathComponent("pending")
         let decisionDir = barBase.appendingPathComponent("decisions")
@@ -1388,15 +1399,19 @@ final class StatusModel {
             return
         }
 
-        // Fallback for Codex Desktop rollout approvals (no hook IPC): bring Codex forward,
-        // and click the matching Allow/Deny AX button automatically if Accessibility is granted.
+        // Fallback for desktop rollout approvals (no hook IPC): bring the active app forward,
+        // and click the matching Allow/Deny AX button on Codex Desktop if Accessibility is granted.
         activateFocusApp()
         if action == "allow" || action == "deny" {
             let allow = (action == "allow")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                _ = Self.clickDesktopApprovalButton(allow: allow)
+            if activeAgent == .codex {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    _ = Self.clickDesktopApprovalButton(allow: allow)
+                }
+                showToast(allow ? "Focusing Codex to allow…" : "Focusing Codex to deny…")
+            } else {
+                showToast(allow ? "Focusing Claude to allow…" : "Focusing Claude to deny…")
             }
-            showToast(allow ? "Focusing Codex to allow…" : "Focusing Codex to deny…")
         }
     }
 
@@ -1680,11 +1695,23 @@ final class StatusModel {
                 case .codex: sub = "Codex is asking for permission"
                 }
             }
-            let actions = [
-                SceneAction(id: "allow", title: "✓ Allow", style: .approve),
-                SceneAction(id: "deny", title: "✕ Deny", style: .deny),
-                SceneAction(id: "open", title: "Open", style: .neutral),
-            ]
+            let actions: [SceneAction]
+            if activeAgent == .antigravity,
+               let sid = w.first?.id,
+               let pending = agy.conversations.first(where: { $0.id == sid })?.pendingInteraction,
+               !pending.canInlineApprove {
+                let isQuestionOrForm = (pending.kind == "askQuestion" || pending.kind == "elicitation")
+                actions = [
+                    SceneAction(id: "open", title: isQuestionOrForm ? "Open to Answer" : "Open", style: .approve),
+                    SceneAction(id: "deny", title: isQuestionOrForm ? "✕ Skip" : "✕ Deny", style: .deny),
+                ]
+            } else {
+                actions = [
+                    SceneAction(id: "allow", title: "✓ Allow", style: .approve),
+                    SceneAction(id: "deny", title: "✕ Deny", style: .deny),
+                    SceneAction(id: "open", title: "Open", style: .neutral),
+                ]
+            }
             return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub, agent: activeAgent, actions: actions, attentionPulse: needsAttention)
 
         case .working:
