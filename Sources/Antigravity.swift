@@ -1001,9 +1001,12 @@ final class AntigravityMonitor {
         var list: [ConversationState] = []
         var history: [DbChatEntry] = []
         var seenInList: Set<String> = []
+        let dbExists = fm.fileExists(atPath: dbURL.path)
+        var dbReadOK = !dbExists
 
         if sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db {
             defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 150)
 
             let sql = """
             SELECT conversation_id, title, preview, project_id, status, not_fully_idle, workspace_uris, step_count, last_modified_time
@@ -1016,7 +1019,10 @@ final class AntigravityMonitor {
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
                 defer { sqlite3_finalize(stmt) }
 
-                while sqlite3_step(stmt) == SQLITE_ROW {
+                var stepRc: Int32 = SQLITE_OK
+                while true {
+                    stepRc = sqlite3_step(stmt)
+                    guard stepRc == SQLITE_ROW else { break }
                     let str: (Int32) -> String = { idx in
                         guard let p = sqlite3_column_text(stmt, idx) else { return "" }
                         return String(cString: p)
@@ -1143,8 +1149,17 @@ final class AntigravityMonitor {
                     prevStatusById[cid] = st.status
                     list.append(st)
                 }
+                dbReadOK = (stepRc == SQLITE_DONE)
             }
-            cachedChatHistory = history
+            if dbReadOK {
+                cachedChatHistory = history
+            }
+        }
+        if !dbReadOK {
+            lastDbSignature = ""
+            if list.isEmpty && !conversations.isEmpty {
+                return
+            }
         }
 
         // Synthesize active/waiting LS trajectories not yet persisted in SQLite (brand-new chats or waiting subagents)

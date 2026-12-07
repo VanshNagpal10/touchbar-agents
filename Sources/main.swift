@@ -2161,6 +2161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     let alertsMenu = NSMenu()
     let soundChoiceMenu = NSMenu()
     let alertsMenuItem = NSMenuItem(title: "Alerts", action: nil, keyEquivalent: "")
+    let loginItem = NSMenuItem(title: "Start at Login", action: nil, keyEquivalent: "")
+    let moveAppsItem = NSMenuItem(title: "Move to Applications…", action: nil, keyEquivalent: "")
+    private var showBarObserver: NSObjectProtocol?
     private var lastRenderedIconKey: String = ""
 
     var keepShowing: Bool {
@@ -2203,6 +2206,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     func applicationDidFinishLaunching(_ n: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        guard AppLaunchCoordinator.prepareOnLaunch() else {
+            NSApp.terminate(nil)
+            return
+        }
+        LaunchAtLoginManager.migrateLegacyLaunchAgentsIfNeeded()
+        AgentHookInstaller.shared.syncOnLaunchIfNeeded()
+
+        showBarObserver = DistributedNotificationCenter.default().addObserver(
+            forName: AppLaunchCoordinator.showBarNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.model.clearAttention()
+            self?.showBar()
+        }
+
         if StatusModel.canUseUserNotifications {
             UNUserNotificationCenter.current().delegate = self
             if model.alertBannerEnabled {
@@ -2382,6 +2401,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
         menu.addItem(.separator())
+
+        loginItem.action = #selector(toggleStartAtLogin(_:))
+        loginItem.target = self
+        loginItem.state = LaunchAtLoginManager.isEnabled ? .on : .off
+        menu.addItem(loginItem)
+
+        let hooksItem = menu.addItem(withTitle: "Setup / Repair Agent Hooks…", action: #selector(setupAgentHooks(_:)), keyEquivalent: "")
+        hooksItem.target = self
+
+        moveAppsItem.action = #selector(moveToApplications(_:))
+        moveAppsItem.target = self
+        moveAppsItem.isHidden = AppLaunchCoordinator.isInApplicationsFolder
+        menu.addItem(moveAppsItem)
+
+        menu.addItem(.separator())
+        let versionStr = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.1.0"
+        let versionItem = menu.addItem(withTitle: "TouchBar Agents v\(versionStr)", action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
         menu.addItem(withTitle: "Quit TouchBar Agents", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
@@ -2477,9 +2514,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         case .codex: PetStore.shared.activePet.name
         }
         statusLine.title = "\(mascot) · \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+        loginItem.state = LaunchAtLoginManager.isEnabled ? .on : .off
+        moveAppsItem.isHidden = AppLaunchCoordinator.isInApplicationsFolder
         rebuildAlertsMenu()
         rebuildAgentMenu()
         rebuildPetMenu()
+    }
+
+    @objc private func toggleStartAtLogin(_ sender: NSMenuItem) {
+        let target = !LaunchAtLoginManager.isEnabled
+        do {
+            try LaunchAtLoginManager.setEnabled(target)
+            sender.state = LaunchAtLoginManager.isEnabled ? .on : .off
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not update Start at Login"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
+    @objc private func setupAgentHooks(_ sender: Any?) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let report = AgentHookInstaller.shared.syncAll(forceSetupMissingTools: true)
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = report.errorMessage == nil ? "Agent Hooks Ready" : "Agent Hook Setup Incomplete"
+                var body = "Codex CLI: \(report.codexStatus)\nClaude Code: \(report.claudeStatus)\nAntigravity: \(report.antigravityStatus)"
+                if report.trustedCount > 0 {
+                    body += "\n\nTrusted \(report.trustedCount) Codex hook entry(s)."
+                }
+                if let err = report.errorMessage {
+                    body += "\n\nDetails:\n\(err)"
+                    alert.alertStyle = .warning
+                } else {
+                    alert.alertStyle = .informational
+                }
+                alert.informativeText = body
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func moveToApplications(_ sender: Any?) {
+        AppLaunchCoordinator.promptAndMoveToApplications(ifFromDiskImage: false)
     }
 
     @objc private func toggleAlertSound(_ sender: NSMenuItem) {

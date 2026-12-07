@@ -118,16 +118,28 @@ TouchBar Agents also supports **Claude Code** out of the box alongside Codex and
 
 ## Requirements
 
-- macOS on a MacBook with a Touch Bar
+- macOS 11+ on a MacBook with a Touch Bar (Universal Binary: Apple Silicon & Intel)
 - Any combination of:
   - [OpenAI Codex](https://openai.com/codex/) (Desktop via `ChatGPT.app` and/or `codex` CLI)
   - **Antigravity**
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
-- Xcode Command Line Tools (`swiftc`)
+- *Only if building from source:* Xcode / Xcode Command Line Tools (`swiftc`)
 
 ---
 
 ## Install
+
+### Option 1: Standalone App (`.dmg`, No Cloning Required)
+
+1. Download the latest `TouchBar-Agents-*-universal.dmg` from [GitHub Releases](https://github.com/VanshNagpal10/touchbar-agents/releases).
+2. Drag **`TouchBar Agents.app`** into **`Applications`**.
+3. **First launch (unsigned open-source build):** If macOS says *"Apple could not verify 'TouchBar Agents'"*, either click **Open Anyway** in **System Settings → Privacy & Security**, or run once:
+   ```bash
+   xattr -d com.apple.quarantine "/Applications/TouchBar Agents.app"
+   ```
+4. Launch **TouchBar Agents** from **Applications** or **Spotlight (`⌘Space`)** — it automatically sets up Codex CLI & Claude Code hooks on first launch (Antigravity works out of the box), extracts any local Codex pet spritesheets, and lets you enable **Start at Login** from the menu bar icon.
+
+### Option 2: Build & Install from Source
 
 ```bash
 git clone https://github.com/VanshNagpal10/touchbar-agents.git
@@ -135,27 +147,35 @@ cd touchbar-agents
 ./install.sh
 ```
 
-To start TouchBar Agents automatically at login:
+To also start TouchBar Agents automatically at login:
 
 ```bash
 ./install.sh --login
 ```
 
-### What `install.sh` does
+### Packaging a Distributable `.dmg`
 
-1. Runs `./build.sh` to compile `build/TouchBar Agents.app` and extract the Codex pet spritesheets from `/Applications/ChatGPT.app/Contents/Resources/app.asar` (if installed).
-2. Copies `hooks/codexbar-hook.sh` to `~/.codex/codexbar/codexbar-hook.sh`, safely merges Codex hook entries into `~/.codex/hooks.json` (backing up to `~/.codex/hooks.json.codexbar-backup`), and marks them trusted via `codex app-server`.
-3. If Claude Code is detected (`~/.claude` or `claude` CLI), copies `hooks/claudebar-hook.sh` and `hooks/claudebar-statusline.sh` to `~/.claude/claudebar/` and safely merges Claude hooks & statusline config into `~/.claude/settings.json` (backing up to `~/.claude/settings.json.claudebar-backup`).
-4. Launches `build/TouchBar Agents.app`.
+```bash
+./package_dmg.sh
+```
+
+Outputs a compressed Universal `.dmg` (`arm64` + `x86_64`) with SHA-256 checksum into `dist/`.
+
+### What Setup Does
+
+1. Compiles `TouchBar Agents.app` (`arm64` + `x86_64`) and bundles hook scripts plus `AppIcon.icns`.
+2. Installs/updates `~/.codex/codexbar/codexbar-hook.sh`, safely merges Codex hook entries into `~/.codex/hooks.json` (backing up to `~/.codex/hooks.json.codexbar-backup`), and marks them trusted via `codex app-server`.
+3. If Claude Code is detected (`~/.claude` or `claude` CLI), installs/updates `~/.claude/claudebar/` hook/statusline scripts and merges them into `~/.claude/settings.json` (backing up to `~/.claude/settings.json.claudebar-backup`).
+4. Installs to **`/Applications/TouchBar Agents.app`** and launches it.
 
 ---
 
 ## Everyday use
 
-- **Start it:** `open "build/TouchBar Agents.app"`
-- **After editing code:** `./build.sh`, then quit from the menu bar icon and open again (or run `./install.sh`)
-- **Configure alerts, agent, pet, presets, chats, or preview animations:** menu bar icon → **Alerts** / **Agent** / **Pet** / **Show Presets & Workflows (20s)** / **Switch Chat / Thread (20s)** / **Edit Custom Presets…** / **Preview animation**
-- **Hide / Quit:** menu bar icon → **Hide from Touch Bar** / **Quit TouchBar Agents**
+- **Launch anytime:** Open **TouchBar Agents** from **Applications** or Spotlight (`⌘Space`) — launching again while running wakes the Touch Bar strip
+- **Start at Login / Re-sync Hooks:** Menu bar icon → **Start at Login** / **Setup / Repair Agent Hooks…**
+- **Configure alerts, agent, pet, presets, chats, or preview animations:** Menu bar icon → **Alerts** / **Agent** / **Pet** / **Show Presets & Workflows (20s)** / **Switch Chat / Thread (20s)** / **Edit Custom Presets…** / **Preview animation**
+- **Hide / Quit:** Menu bar icon → **Hide from Touch Bar** / **Quit TouchBar Agents**
 
 ---
 
@@ -164,6 +184,7 @@ To start TouchBar Agents automatically at login:
 ```bash
 ./install.sh --uninstall
 ```
+*(Or drag `/Applications/TouchBar Agents.app` to Trash and turn off **Start at Login** first.)*
 
 ---
 

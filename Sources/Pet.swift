@@ -185,9 +185,15 @@ final class PetStore {
     ]
 
     private let codexHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+    private let cachedPetsDir: URL = {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("TouchBar Agents/pets", isDirectory: true)
+    }()
     private var lastConfigCheck = 0.0
     private var configMTime: Date?
     private var globalStateMTime: Date?
+    private var didSyncAsarPets = false
     private var cachedCodexPetId: String = "codex"
     private var cachedCatalog: [PetInfo] = []
     private var sheetCache: [String: PetSheet] = [:]
@@ -205,6 +211,11 @@ final class PetStore {
         let now = CACurrentMediaTime()
         guard force || now - lastConfigCheck >= 1.0 else { return }
         lastConfigCheck = now
+
+        if !didSyncAsarPets {
+            didSyncAsarPets = true
+            extractLocalCodexAsarPetsIfNeeded()
+        }
 
         let cfgURL = codexHome.appendingPathComponent("config.toml")
         let gsURL = codexHome.appendingPathComponent(".codex-global-state.json")
@@ -266,10 +277,88 @@ final class PetStore {
         let bundledPetsDir = Bundle.main.resourceURL?.appendingPathComponent("pets")
         for spec in Self.builtIns {
             let bundled = bundledPetsDir?.appendingPathComponent("\(spec.id).webp")
-            let url = (bundled.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil })
+            let cached = cachedPetsDir.appendingPathComponent("\(spec.id).webp")
+            let url: URL?
+            if let bundled, FileManager.default.fileExists(atPath: bundled.path) {
+                url = bundled
+            } else if FileManager.default.fileExists(atPath: cached.path) {
+                url = cached
+            } else {
+                url = nil
+            }
             out.append(PetInfo(id: spec.id, name: spec.name, accentHex: spec.accent, spritesheetURL: url, isCustom: false))
         }
         return out
+    }
+
+    /// Reads pet spritesheets locally from ChatGPT.app / Codex.app into Application Support cache
+    /// so standalone DMG installs still show all 9 Codex pets without bundling third-party assets.
+    private func extractLocalCodexAsarPetsIfNeeded() {
+        let fm = FileManager.default
+        let asarCandidates = [
+            "/Applications/ChatGPT.app/Contents/Resources/webview.asar",
+            "/Applications/ChatGPT.app/Contents/Resources/app.asar",
+            "/Applications/Codex.app/Contents/Resources/webview.asar",
+            "/Applications/Codex.app/Contents/Resources/app.asar",
+        ]
+        guard let srcPath = asarCandidates.first(where: { fm.fileExists(atPath: $0) }) else { return }
+        let stampFile = cachedPetsDir.appendingPathComponent(".asar-stamp")
+        let srcMTime = ((try? fm.attributesOfItem(atPath: srcPath))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let stampSig = "\(srcPath)|\(Int(srcMTime))"
+        let allCached = Self.builtIns.allSatisfy { fm.fileExists(atPath: cachedPetsDir.appendingPathComponent("\($0.id).webp").path) }
+        if allCached, let existingStamp = try? String(contentsOf: stampFile, encoding: .utf8), existingStamp == stampSig {
+            return
+        }
+
+        guard let fh = FileHandle(forReadingAtPath: srcPath) else { return }
+        defer { try? fh.close() }
+        let hdrData = fh.readData(ofLength: 16)
+        guard hdrData.count == 16 else { return }
+
+        func readUInt32LE(_ d: Data, _ off: Int) -> UInt32 {
+            d.subdata(in: off..<(off + 4)).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+        }
+        let headerSize = UInt64(readUInt32LE(hdrData, 4))
+        let jsonLen = Int(readUInt32LE(hdrData, 12))
+        guard jsonLen > 0, jsonLen < 64 * 1024 * 1024 else { return }
+        let jsonData = fh.readData(ofLength: jsonLen)
+        guard jsonData.count == jsonLen,
+              let root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return }
+
+        var assetsNode: [String: Any]?
+        if let webview = ((root["files"] as? [String: Any])?["webview"] as? [String: Any]),
+           let assets = ((webview["files"] as? [String: Any])?["assets"] as? [String: Any]),
+           let files = assets["files"] as? [String: Any] {
+            assetsNode = files
+        }
+        guard let assets = assetsNode else { return }
+
+        // ChatGPT bundles both low-res/static and full spritesheets per pet; keep the largest per pet ID.
+        var bestByPet: [String: (offset: UInt64, size: Int)] = [:]
+        for (name, rawNode) in assets {
+            guard name.hasSuffix(".webp"),
+                  let split = name.range(of: "-spritesheet-"),
+                  let node = rawNode as? [String: Any],
+                  let sizeNum = node["size"] as? NSNumber else { continue }
+            let petId = String(name[..<split.lowerBound])
+            let size = sizeNum.intValue
+            let offVal: UInt64? = (node["offset"] as? String).flatMap { UInt64($0) }
+                ?? (node["offset"] as? NSNumber)?.uint64Value
+            guard let offset = offVal, size > 0 else { continue }
+            if let cur = bestByPet[petId], cur.size >= size { continue }
+            bestByPet[petId] = (offset, size)
+        }
+        guard !bestByPet.isEmpty else { return }
+
+        try? fm.createDirectory(at: cachedPetsDir, withIntermediateDirectories: true)
+        let dataBase = 8 + headerSize
+        for (petId, entry) in bestByPet {
+            try? fh.seek(toOffset: dataBase + entry.offset)
+            let bytes = fh.readData(ofLength: entry.size)
+            guard bytes.count == entry.size else { continue }
+            try? bytes.write(to: cachedPetsDir.appendingPathComponent("\(petId).webp"), options: .atomic)
+        }
+        try? stampSig.write(to: stampFile, atomically: true, encoding: .utf8)
     }
 
     private func loadCustomPets(folder: String, manifest: String, prefix: String) -> [PetInfo] {

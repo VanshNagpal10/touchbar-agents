@@ -1,5 +1,7 @@
-# Build output (recreate with ./build.sh)
+# Build & release output (recreate with ./build.sh or ./package_dmg.sh)
 build/
+dist/
+*.dmg
 
 # Reference screen recordings / scratch assets
 *.mov
